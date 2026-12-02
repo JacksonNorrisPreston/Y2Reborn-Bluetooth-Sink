@@ -121,12 +121,15 @@ impl Runtime {
     }
 
     /// The engine's events: what the owner should know (a capture lost, the
-    /// wired output failing) as flashes; the drift metric only logs.
+    /// wired output failing) as flashes; the drift metric only logs. `Ended`
+    /// clears the handle: a self-ended engine (its stream went away) must not
+    /// block the next status snapshot from spawning a fresh one.
     pub(crate) fn receiver_tick(&mut self) {
         let Some(events) = &self.receiver_events else {
             return;
         };
         let mut flash: Option<String> = None;
+        let mut ended = false;
         while let Ok(event) = events.try_recv() {
             match event {
                 Event::Streaming => {
@@ -143,8 +146,15 @@ impl Runtime {
                 Event::WiredFailed(error) => {
                     flash = Some(format!("Headphone output error: {error}"));
                 }
-                Event::Drift { .. } | Event::Ended => {}
+                Event::Drift { .. } => {}
+                Event::Ended => ended = true,
             }
+        }
+        if ended {
+            self.receiver = None;
+            self.receiver_events = None;
+            self.receiver_generation = 0;
+            self.receiver_address.clear();
         }
         if let Some(text) = flash {
             self.ui.flash(text);

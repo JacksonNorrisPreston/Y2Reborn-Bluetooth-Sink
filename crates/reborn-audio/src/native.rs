@@ -781,11 +781,19 @@ impl AlsaCapture {
         if !valid_address(address) {
             return Err("capture needs a phone address".into());
         }
+        // The observed PCM's device is a full BlueZ path
+        // (/org/bluez/hci0/dev_AA_BB_…); the address names its tail, as the
+        // sink spec's validation compares it (SinkSpec::validate_bluetooth_
+        // observation).
         let expected = BluetoothPcm::expected_device_path(address);
+        let pcm_device = pcm.device.rsplit('/').next().unwrap_or_default();
         if pcm.transport_generation == 0 || pcm.object.is_empty() {
             return Err("phone PCM has no observed transport epoch".into());
         }
-        if !pcm.is_a2dp_capture_for(&expected) {
+        if !pcm_device.eq_ignore_ascii_case(&expected)
+            || pcm.mode != "source"
+            || pcm.transport != "A2DP-sink"
+        {
             return Err("observed PCM is not this phone's capture stream".into());
         }
         if pcm.channels != Some(2) {
