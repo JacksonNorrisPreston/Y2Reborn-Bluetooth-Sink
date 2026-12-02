@@ -323,6 +323,10 @@ fn run(
     let mut last_metric = Instant::now();
     let mut ppm: i64 = 0;
     let (mut underruns, mut drops) = (0u64, 0u64);
+    // The truth the drift metric carries: everything read from the phone and
+    // everything written to the DAC, cumulative, so a session's real input and
+    // output rates can be computed from two metrics.
+    let (mut read_frames, mut written_frames) = (0u64, 0u64);
     let mut capture_buf = vec![0u8; 2048 * in_frame];
     let mut carry: Vec<u8> = Vec::new();
     // The capture retry's backoff: 200 ms, 500 ms, 1 s, then 2 s repeating
@@ -370,6 +374,7 @@ fn run(
                     Ok(0) => break,
                     Ok(n) => {
                         last_data = Instant::now();
+                        read_frames += n as u64;
                         ring.extend(&capture_buf[..n * in_frame]);
                     }
                     Err(error) => {
@@ -495,6 +500,7 @@ fn run(
                 // same frame size the processor outputs and carry holds.
                 match sink.write(&carry) {
                     Ok(written) => {
+                        written_frames += written as u64;
                         carry.drain(..written * out_frame);
                     }
                     Err(error) => return ended(Event::WiredFailed(error)),
@@ -532,12 +538,23 @@ fn run(
         }
 
         // 5. The drift control: the ring's fill against its target becomes a
-        // ratio correction, applied over the next second of output.
+        // ratio correction, applied over the next second of output. The DAC's
+        // consumption is the invariant (it takes its rate whatever we do), so
+        // the ratio decides how much input that consumption needs: a LOW ring
+        // means the phone is behind and the output must produce MORE frames
+        // per input (stretch, feed the DAC from less); a HIGH ring means the
+        // phone is ahead and the output must produce FEWER (squeeze, spend the
+        // surplus). FFmpeg's compensation counts its delta the other way (a
+        // negative delta produces fewer output frames — pinned by a host test),
+        // so the correction is the error's NEGATION. The player's stutter
+        // (2026-12-02) was this sign inverted: a low ring slowed the output,
+        // starved the DAC by exactly the compensation and never refilled —
+        // the ratio pinned at the clamp while the underruns climbed.
         if processor.is_some() && last_check.elapsed() >= tuning.drift_check {
             last_check = Instant::now();
             let fill = (ring.len() / in_frame) as i64;
             let error_ms = (fill - target as i64) * 1000 / rate.max(1) as i64;
-            let wanted = (error_ms * tuning.ppm_per_ms).clamp(-tuning.max_ppm, tuning.max_ppm);
+            let wanted = (-(error_ms) * tuning.ppm_per_ms).clamp(-tuning.max_ppm, tuning.max_ppm);
             let step = (wanted - ppm).clamp(-tuning.slew_ppm, tuning.slew_ppm);
             ppm += step;
             let out_rate = wired
@@ -546,7 +563,19 @@ fn run(
                 .unwrap_or(WIRED_RATE);
             let distance = frames(out_rate, Duration::from_secs(1)) as u32;
             let delta = (ppm * distance as i64 / 1_000_000) as i32;
-            let _ = processor.as_mut().map(|p| p.compensate(delta, distance));
+            if let Some(error) = processor
+                .as_mut()
+                .and_then(|p| p.compensate(delta, distance).err())
+            {
+                log.emit(
+                    Level::Warn,
+                    "receiver",
+                    "receiver_compensate_failed",
+                    "the drift correction was not applied",
+                    Some(correlation),
+                    json!({"error": error, "ppm": ppm}),
+                );
+            }
         }
         if last_metric.elapsed() >= tuning.metric {
             last_metric = Instant::now();
@@ -557,7 +586,9 @@ fn run(
                 "the phone's clock against the DAC's",
                 Some(correlation),
                 json!({"ppm": ppm, "underruns": underruns, "drops": drops,
-                       "ring_ms": (ring.len() / in_frame) * 1000 / rate.max(1) as usize}),
+                       "ring_ms": (ring.len() / in_frame) * 1000 / rate.max(1) as usize,
+                       "read_frames": read_frames, "written_frames": written_frames,
+                       "queued_frames": wired.as_ref().and_then(|s| s.queued()).unwrap_or(0)}),
             );
             let _ = events.send(Event::Drift {
                 ppm,
@@ -905,7 +936,9 @@ mod tests {
     #[test]
     fn a_phone_faster_than_the_dac_is_compensated() {
         // The phone produces 20 % more than the DAC (a realtime sink) drains;
-        // the ring grows and the compensation turns positive.
+        // the ring grows past its target and the compensation squeezes: the
+        // output produces fewer frames per input (a negative ppm), spending
+        // the surplus instead of dropping it.
         let started = Instant::now();
         let sent = Arc::new(AtomicU64::new(0));
         let sent_view = sent.clone();
@@ -934,7 +967,52 @@ mod tests {
                 Event::Drift { ppm, .. } => Some(*ppm),
                 _ => None,
             })
+            .min();
+        assert!(
+            ppm.unwrap_or_default() < -100,
+            "the ratio squeezed: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_phone_behind_the_dac_stretches_and_never_pins_the_ratio() {
+        // The stutter (2026-12-02): the phone delivers 1 % under the DAC's
+        // drain. The ring sits below its target, so the output must STRETCH —
+        // produce more frames per input (a positive ppm) — to keep the DAC fed
+        // from the slower stream. The inverted sign pinned the ratio at the
+        // negative clamp and starved the sink by its own compensation.
+        let started = Instant::now();
+        let sent = Arc::new(AtomicU64::new(0));
+        let sent_view = sent.clone();
+        let capture = move || {
+            let sent = sent_view.clone();
+            Ok(Box::new(FakeCapture {
+                rate: 44_100,
+                script: Box::new(move || {
+                    let produced = (Instant::now().duration_since(started).as_secs_f64()
+                        * 0.99
+                        * f64::from(44_100)) as u64;
+                    Ok(produced.saturating_sub(sent.swap(produced, Ordering::Relaxed)) as usize)
+                }),
+            }) as Box<dyn CaptureStream>)
+        };
+        let sink = Arc::new(Mutex::new(FakeSink::new(true)));
+        let factory = move || {
+            let sink = sink.clone();
+            Ok(Box::new(FakeSinkView(sink)) as Box<dyn AudioSink>)
+        };
+        let (_handle, events) = ReceiverHandle::spawn(spec(), Box::new(capture), Box::new(factory));
+        let seen = collect(&events, Duration::from_millis(600));
+        let ppm = seen
+            .iter()
+            .filter_map(|e| match e {
+                Event::Drift { ppm, .. } => Some(*ppm),
+                _ => None,
+            })
             .max();
-        assert!(ppm.unwrap_or_default() > 100, "the ratio rose: {seen:?}");
+        assert!(
+            ppm.unwrap_or_default() > 100,
+            "the ratio stretched: {seen:?}"
+        );
     }
 }

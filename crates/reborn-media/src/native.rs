@@ -1389,6 +1389,60 @@ mod tests {
         );
     }
 
+    /// The engine's drift control relies on compensation changing the output rate of an
+    /// equal-rate stream (the receiver's stutter, 2026-12-02: on the player the ratio looked
+    /// pinned and the ring never filled — this pins the primitive it stands on).
+    #[test]
+    fn compensation_changes_the_output_rate_of_an_equal_rate_stream() {
+        let mut processor = PcmProcessor::new(
+            44_100,
+            PcmFormat::S16LE,
+            44_100,
+            PcmFormat::S16LE,
+            &DspConfig::with_volume(100),
+        )
+        .unwrap();
+        let push = |p: &mut PcmProcessor, frames: usize| {
+            p.push(&vec![0u8; frames * 4]).unwrap();
+        };
+        let pull_all = |p: &mut PcmProcessor| -> usize {
+            let mut buffer = vec![0u8; 4096 * 4];
+            let mut frames = 0;
+            loop {
+                let n = p.pull(&mut buffer).unwrap();
+                if n == 0 {
+                    return frames;
+                }
+                frames += n;
+            }
+        };
+        // Warm the graph, then hold it steady without compensation.
+        push(&mut processor, 8192);
+        let _ = pull_all(&mut processor);
+        push(&mut processor, 44_100);
+        let plain = pull_all(&mut processor);
+        assert_eq!(plain, 44_100, "an equal-rate stream is 1:1");
+        // The engine's shape: the delta is a fraction of the distance, so a
+        // 1 % ratio change over one second of output is 441 samples, not ppm.
+        processor.compensate(-441, 44_100).unwrap();
+        push(&mut processor, 44_100);
+        let slowed = pull_all(&mut processor);
+        let change = 100.0 - slowed as f64 / 44_100.0 * 100.0;
+        assert!(
+            (0.8..=1.2).contains(&change),
+            "a -1 % delta must slow the output by about 1 %: {slowed} of 44,100 ({change:.2} %)"
+        );
+        // And the other direction, as a ring below its target wants.
+        processor.compensate(441, 44_100).unwrap();
+        push(&mut processor, 44_100);
+        let quickened = pull_all(&mut processor);
+        let change = quickened as f64 / 44_100.0 * 100.0 - 100.0;
+        assert!(
+            (0.8..=1.2).contains(&change),
+            "a +1 % delta must speed the output by about 1 %: {quickened} of 44,100"
+        );
+    }
+
     /// Lyrics in a song's tags (here an ID3v2.4 USLT frame) come from the file's header; a file
     /// without any has none, and a limit too small is "too_large".
     #[test]
