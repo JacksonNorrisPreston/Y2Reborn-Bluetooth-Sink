@@ -37,7 +37,10 @@ use reborn_library::{Database, Scanner};
 use reborn_observability::{HealthState, Level, Observer};
 use reborn_platform::client;
 use reborn_platform::{avrcp, bluetooth, input, kernel_events, power, storage, wifi};
-use reborn_ui::{BluetoothDeviceView, BluetoothView, NetworkView, Ui, WifiStatus, WifiView};
+use reborn_ui::{
+    BluetoothDeviceView, BluetoothView, NetworkView, ReceiverMedia, ReceiverView, Ui, WifiStatus,
+    WifiView,
+};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -509,6 +512,17 @@ fn transport_epoch_state(
         Ok(pcm) if pcm.transport_generation != 0 => TransportEpochState::Changed,
         _ => TransportEpochState::Unavailable,
     }
+}
+
+/// Whether the radio as last observed holds sleep off (Receiver Mode's §8): a phone connected
+/// or streaming — asleep, the radio is off and the phone's stream dies. Receiver Mode with no
+/// phone, and Source Mode always, sleep by the normal rules.
+fn receiver_holds_sleep_off(bt: &bluetooth::Status) -> bool {
+    reborn_core::platform::receiver_holds_sleep(
+        bt.mode == bluetooth::BluetoothMode::Receiver,
+        bt.receiver.as_ref().is_some_and(|r| r.connected.is_some()),
+        bt.receiver.as_ref().is_some_and(|r| r.streaming),
+    )
 }
 
 #[derive(Default, Clone, Copy)]
@@ -1051,6 +1065,10 @@ mod update_health_tests;
 #[cfg(test)]
 #[path = "main_tests/bluetooth_epoch_tests.rs"]
 mod bluetooth_epoch_tests;
+
+#[cfg(test)]
+#[path = "main_tests/receiver_sleep_tests.rs"]
+mod receiver_sleep_tests;
 
 #[cfg(test)]
 #[path = "main_tests/runtime_dirty_tests.rs"]

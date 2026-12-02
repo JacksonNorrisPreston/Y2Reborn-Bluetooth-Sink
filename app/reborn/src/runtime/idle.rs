@@ -199,6 +199,11 @@ impl Runtime {
                 AwakeReason::Busy
             });
         }
+        // A connected or streaming phone keeps the player awake (§8): asleep, the radio is off
+        // and the phone's stream dies. Receiver Mode with no phone sleeps as usual.
+        if crate::receiver_holds_sleep_off(&self.bt_state) {
+            return;
+        }
         if reborn_core::platform::headset_pause_awake(
             self.headset_paused.map(|since| since.elapsed().as_secs()),
         ) {
@@ -281,6 +286,7 @@ impl Runtime {
     /// The screen is dark and nothing goes on: no sound, no platform task,
     /// no start, scan, reconfiguration, seek or wait for headphones in
     /// flight. The main loop and the watchdog then wait longer (`dark`).
+    /// A receiver phone streaming is sound: the loop keeps servicing the bridge.
     pub(crate) fn dark_and_quiet(&self) -> bool {
         !self.headless
             && self.model.screen_off
@@ -289,6 +295,7 @@ impl Runtime {
                 self.model.playback,
                 PlaybackState::Playing | PlaybackState::Buffering
             )
+            && !self.ui.receiver_streaming
             && !self.model.library.scanning
             && self.query.is_none()
             && self.pending_reconfiguration.is_none()

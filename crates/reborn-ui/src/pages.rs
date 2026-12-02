@@ -6,7 +6,8 @@
 mod library;
 mod radio;
 use crate::{
-    components::output_label, BluetoothDeviceView, Item, NetworkView, RowKind, Ui, WifiStatus,
+    components::output_label, BluetoothDeviceView, BluetoothView, Item, NetworkView, ReceiverMedia,
+    ReceiverView, RowKind, Ui, WifiStatus,
 };
 use reborn_core::{
     platform::{
@@ -204,6 +205,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         Screen::Home => Page::rows(home_rows(&m.settings, ui.home_shelves(tracks))),
         Screen::Music => Page::rows(music(ui, m, tracks)),
         Screen::HomeMenu => home_menu(ui, m, tracks),
+        Screen::NowPlaying if ui.bluetooth.receiver_phone().is_some() => Page::default(),
         Screen::NowPlaying if m.current().is_none() => Page::hero(
             "Nothing Playing",
             "Choose an album, artist or song to start listening.",
@@ -218,6 +220,7 @@ fn page_of(ui: &Ui, m: &AppModel, tracks: &[Track]) -> Page {
         Screen::RadioCategories => radio::radio_categories(ui),
         Screen::RadioInfo => radio::radio_info(ui),
         Screen::Bluetooth if m.navigation.filter == BT_CODECS => Page::rows(codec_rows(ui, m)),
+        Screen::Bluetooth if m.navigation.filter == BT_RECEIVER => Page::rows(receiver_rows(ui)),
         Screen::Bluetooth => radio_firmware(m, "Bluetooth").unwrap_or_else(|| bluetooth(ui, m)),
         Screen::PcTransfer => pc_transfer(m),
         Screen::SettingsAudio => sound(ui, m),
@@ -902,41 +905,49 @@ fn bluetooth(ui: &Ui, m: &AppModel) -> Page {
             "Turn it on to listen with wireless headphones.",
         )
         .with_rows(vec![
-            row("Bluetooth", "bt_power", "").with_kind(RowKind::Toggle(false))
+            row("Bluetooth", "bt_power", "").with_kind(RowKind::Toggle(false)),
+            receiver_row(b),
         ]);
     }
-    let mut rows = vec![row("Bluetooth", "bt_power", "").with_kind(RowKind::Toggle(true))];
-    let mut devices: Vec<&BluetoothDeviceView> = b.devices.iter().collect();
-    devices.sort_by_key(|d| (!d.connected, !d.saved_pairing()));
-    for d in devices {
-        rows.push(row(
-            &d.name,
-            &format!("bt_device:{}", d.path),
-            d.description(),
-        ));
-    }
-    let scanning = b.scan.active();
-    rows.push(disabled(
-        row(
-            if scanning {
-                "Searching…"
-            } else {
-                "Search for Devices"
-            },
-            "bt_scan",
-            "",
-        ),
-        !scanning,
-    ));
-    if !b.codec_choices.is_empty() {
-        rows.push(
+    let mut rows = vec![
+        row("Bluetooth", "bt_power", "").with_kind(RowKind::Toggle(true)),
+        receiver_row(b),
+    ];
+    // Source Mode's rows (the device list, the search, Sound Quality) hide while the radio is
+    // the receiver: they would only confuse (the radio is not a source).
+    if b.receiver.is_none() {
+        let mut devices: Vec<&BluetoothDeviceView> = b.devices.iter().collect();
+        devices.sort_by_key(|d| (!d.connected, !d.saved_pairing()));
+        for d in devices {
+            rows.push(row(
+                &d.name,
+                &format!("bt_device:{}", d.path),
+                d.description(),
+            ));
+        }
+        let scanning = b.scan.active();
+        rows.push(disabled(
             row(
-                "Sound Quality",
-                "bt_codecs",
-                m.settings.codec_preference.label(),
-            )
-            .with_kind(RowKind::Chevron),
-        );
+                if scanning {
+                    "Searching…"
+                } else {
+                    "Search for Devices"
+                },
+                "bt_scan",
+                "",
+            ),
+            !scanning,
+        ));
+        if !b.codec_choices.is_empty() {
+            rows.push(
+                row(
+                    "Sound Quality",
+                    "bt_codecs",
+                    m.settings.codec_preference.label(),
+                )
+                .with_kind(RowKind::Chevron),
+            );
+        }
     }
     let quality = m.platform.snapshot.bluetooth_quality;
     let mut page = Page::rows(rows);
@@ -944,6 +955,8 @@ fn bluetooth(ui: &Ui, m: &AppModel) -> Page {
         Some("Saved. It applies when nothing plays; headphones reconnect once.".into())
     } else if let Some(problem) = &b.problem {
         Some(problem.clone())
+    } else if b.receiver.is_some() {
+        Some(receiver_line(b))
     } else {
         match b.scan {
             // A search also leaves the player visible for 2 minutes (y2-radiod), for a car
@@ -963,6 +976,95 @@ fn bluetooth(ui: &Ui, m: &AppModel) -> Page {
         }
     };
     page
+}
+
+/// The Bluetooth page's Receiver Mode row: its state in a few words, opening its own page.
+fn receiver_row(b: &BluetoothView) -> Item {
+    row(
+        "Bluetooth Receiver",
+        "bt_receiver",
+        receiver_summary(b.receiver.as_ref()),
+    )
+    .with_kind(RowKind::Chevron)
+}
+
+/// Receiver Mode's state for the Bluetooth page's row: Off, Waiting, or the phone and its stream.
+fn receiver_summary(receiver: Option<&ReceiverView>) -> String {
+    match receiver {
+        None => "Off".into(),
+        Some(r) => match &r.phone {
+            Some(phone) if r.streaming => format!("Streaming: {phone}"),
+            Some(phone) => format!("Connected: {phone}"),
+            None => "Waiting for a phone".into(),
+        },
+    }
+}
+
+/// The line under the Bluetooth page while Receiver Mode is on: where the phone connects from.
+fn receiver_line(b: &BluetoothView) -> String {
+    match b.receiver.as_ref() {
+        Some(r) if r.streaming && r.phone.is_some() => format!(
+            "Playing from {}. The wheel and the EQ shape its sound.",
+            r.phone.clone().unwrap_or_default()
+        ),
+        _ => format!(
+            "Waiting for a phone. Connect from the phone's Bluetooth menu as “{}”.",
+            b.name.as_deref().unwrap_or("Y2Linux")
+        ),
+    }
+}
+
+/// Bluetooth > Bluetooth Receiver: the mode's own page — the switch, the player's visibility to
+/// phones, and the phone itself.
+fn receiver_rows(ui: &Ui) -> Vec<Item> {
+    let b = &ui.bluetooth;
+    let receiver = b.receiver.as_ref();
+    let on = receiver.is_some();
+    let mut rows =
+        vec![row("Bluetooth Receiver", "receiver_mode", on_off(on)).with_kind(RowKind::Toggle(on))];
+    if let Some(receiver) = receiver {
+        let name = b.name.clone().unwrap_or_else(|| "Y2Linux".into());
+        rows.push(
+            row("Visible to Phones", "receiver_visible", name)
+                .with_kind(RowKind::Toggle(receiver.visible)),
+        );
+        if let Some(phone) = &receiver.phone {
+            rows.push(row(phone, "receiver_phone", receiver_phone_line(receiver)));
+            rows.push(row("Disconnect Phone", "receiver_disconnect", ""));
+            if let Some(media) = &receiver.media {
+                rows.push(row(
+                    "Now Playing",
+                    "receiver_media",
+                    media_title_line(media),
+                ));
+            }
+        }
+    }
+    rows
+}
+
+/// The phone row's line: the codec it negotiated and whether its stream runs.
+fn receiver_phone_line(receiver: &ReceiverView) -> String {
+    let codec = receiver.codec.as_deref().unwrap_or("no codec");
+    if receiver.streaming {
+        format!("{codec} · Streaming")
+    } else {
+        format!("{codec} · Paused")
+    }
+}
+
+/// The media row's line: the track the phone says it plays.
+fn media_title_line(media: &ReceiverMedia) -> String {
+    let title = if media.title.is_empty() {
+        "No track info"
+    } else {
+        &media.title
+    };
+    if media.artist.is_empty() {
+        title.into()
+    } else {
+        format!("{title} · {}", media.artist)
+    }
 }
 
 /// Bluetooth > Sound Quality (Settings v2; it was in the service menu): the codec to prefer and
@@ -1278,6 +1380,10 @@ fn sleep(m: &AppModel) -> Page {
         SleepPhase::SleepRefused => ("Player Stayed Awake", match s.problem {
             Some(SleepProblem::ChargerActive) => "Sleep needs the charger disconnected, so Power turned off the screen instead.",
             Some(SleepProblem::PlaybackActive) => "Pause music before putting the player to sleep. Power can turn off the screen while music plays.",
+            Some(SleepProblem::ReceiverActive) => {
+                "A phone is connected to the player, so it stays awake. Disconnect the phone to \
+                 let it sleep."
+            }
             Some(SleepProblem::QualificationPending) => "Sleep is not available yet, so Power turned off the screen instead. You can also power off.",
             Some(SleepProblem::Busy) => "The player is finishing another task. Try again when it finishes.",
             _ => "The player could not sleep safely. Try again or power off.",
@@ -1482,6 +1588,8 @@ pub fn short_version(version: &str) -> String {
 pub(crate) const SOFTWARE_UPDATE: &str = "software";
 /// The filter of `Screen::Bluetooth` that is its Sound Quality page.
 pub(crate) const BT_CODECS: &str = "codecs";
+/// The filter of `Screen::Bluetooth` that is its Bluetooth Receiver page.
+pub(crate) const BT_RECEIVER: &str = "receiver";
 
 /// A settings page that is another page's sub-page (its screen and filter, so a session saved on
 /// it reads in older versions): Customize's pages and pickers, System's Software Update.
@@ -1489,6 +1597,7 @@ pub(crate) fn sub_page(key: &str) -> Option<(Screen, String)> {
     match key {
         "software_update" => Some((Screen::Update, SOFTWARE_UPDATE.into())),
         "bt_codecs" => Some((Screen::Bluetooth, BT_CODECS.into())),
+        "bt_receiver" => Some((Screen::Bluetooth, BT_RECEIVER.into())),
         _ => crate::customize::opens(key).map(|filter| (Screen::Customize, filter)),
     }
 }

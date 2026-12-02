@@ -413,6 +413,20 @@ impl Ui {
             }
             "bt_power" => Effect::BluetoothPower,
             "bt_scan" => Effect::BluetoothScan,
+            // Receiver Mode's own page (the Bluetooth page's row of the same name navigates).
+            "receiver_mode" => Effect::BluetoothReceiver,
+            "receiver_visible" => Effect::BluetoothReceiverVisible,
+            "receiver_disconnect" => {
+                let path = self
+                    .bluetooth
+                    .receiver
+                    .as_ref()
+                    .and_then(|r| r.phone_path.clone())?;
+                Effect::BluetoothDevice {
+                    path,
+                    operation: "disconnect".into(),
+                }
+            }
             _ => return None,
         })
     }

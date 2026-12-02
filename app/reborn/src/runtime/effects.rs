@@ -229,6 +229,15 @@ impl Runtime {
                 .commands
                 .try_send(bluetooth::Command::Name(name))
                 .map_err(|_| "Bluetooth busy")?,
+            Effect::BluetoothReceiver => self.on_bluetooth_receiver()?,
+            Effect::BluetoothReceiverVisible => self.on_bluetooth_receiver_visible()?,
+            Effect::BluetoothMedia(action) => self
+                .bluetooth
+                .as_ref()
+                .ok_or("Bluetooth unavailable")?
+                .commands
+                .try_send(bluetooth::Command::Media(action))
+                .map_err(|_| "Bluetooth busy")?,
             Effect::Output(o) => self.switch(o)?,
             Effect::ConfirmPairing(ok) => self
                 .bluetooth

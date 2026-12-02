@@ -5,7 +5,7 @@ use crate::{
     pages,
     text::{self, Face},
     theme::{alpha, color, fade, HEIGHT, WIDTH},
-    Ui,
+    ReceiverMedia, Ui,
 };
 use reborn_core::{platform::SdCard, AppModel, PlaybackState, RepeatMode, Track};
 use reborn_graphics::{Quad, Tex};
@@ -26,8 +26,7 @@ pub fn now_playing(
 ) {
     let Some(t) = m.current() else {
         return;
-    };
-    // Now Playing is the one screen that wears the cover's colour (UI v4).
+    }; // Now Playing is the one screen that wears the cover's colour (UI v4).
     let accent = ui.cover_accent();
     // The cover's colour washes the top of the screen; the bottom stays dark.
     c.glow(150., 90., 300., 210., alpha(accent, 0x3C));
@@ -282,6 +281,172 @@ pub fn now_playing(
     if let Some(note) = sleep_note(m) {
         c.text_mid_right(x1, cy, &note, Face::R11, color::MUTED);
     }
+}
+
+/// Now Playing while a phone plays to the player (Receiver Mode, the plan's §7.2): the phone's
+/// track as AVRCP told it, the transport buttons commanding the phone, and no local track —
+/// local playback is stopped while the receiver is on.
+pub fn receiver_now_playing(c: &mut Canvas, ui: &Ui, m: &AppModel, interactive: bool) {
+    let Some(receiver) = ui.bluetooth.receiver_phone() else {
+        return;
+    };
+    let media = receiver.media.as_ref();
+    let phone = receiver.phone.clone().unwrap_or_default();
+    let playing = media.is_some_and(ReceiverMedia::playing);
+    // The player's own accent: the phone's stream has no cover to take a colour from.
+    let accent = color::ACCENT;
+    c.glow(150., 90., 300., 210., alpha(accent, 0x3C));
+    c.glow(420., 60., 160., 120., alpha(accent, 0x1E));
+    c.fade_from_bottom(0., 120., WIDTH, HEIGHT - 120., 0x06070ADC);
+    components::status_bar(c, ui, m, "", true);
+
+    // The phone where the cover is: its initials, as a station without a logo.
+    components::initials_tile(c, &phone, 26., 46., 176.);
+    // The three lines: the track, or the phone itself when it tells no track.
+    let (title, second, third) = match media {
+        Some(media) => (
+            if media.title.is_empty() {
+                "Unknown track".into()
+            } else {
+                media.title.clone()
+            },
+            if media.artist.is_empty() {
+                phone.clone()
+            } else {
+                media.artist.clone()
+            },
+            media.album.clone(),
+        ),
+        None => (
+            format!("Playing from {phone}"),
+            String::new(),
+            String::new(),
+        ),
+    };
+    let lines = text::wrap(Face::S25, &title, 236., 2);
+    let mut baseline = 84.;
+    for line in &lines {
+        c.text(222., baseline, line, Face::S25, color::TEXT);
+        baseline += 28.;
+    }
+    let artist_baseline = baseline - 1.;
+    c.text(
+        222.,
+        artist_baseline,
+        &text::fit(Face::R15, &second, 236.),
+        Face::R15,
+        0xDEE1E8FF,
+    );
+    c.text(
+        222.,
+        artist_baseline + 20.,
+        &text::fit(Face::R11, &third, 236.),
+        Face::R11,
+        color::MUTED,
+    );
+    // The info line: the codec the stream negotiated and the app that plays.
+    let info_cy = artist_baseline + 45.;
+    let mut x = 222.;
+    if let Some(codec) = &receiver.codec {
+        x += components::tag(c, x, info_cy, codec, accent) + 8.;
+    }
+    if let Some(app) = media.map(|m| m.app.as_str()).filter(|app| !app.is_empty()) {
+        c.text_mid(x, info_cy, 458. - x, app, Face::R13, color::MUTED);
+    } else if media.is_none() {
+        c.text_mid(
+            x,
+            info_cy,
+            458. - x,
+            "No track info from this phone",
+            Face::S13,
+            color::WARNING,
+        );
+    }
+    // The EQ shapes the phone's stream too (the bridge runs the same DSP); the
+    // shuffle and repeat of local playback are not the phone's to show.
+    if m.settings.active_eq().is_some() {
+        c.icon(Icon::Eq, 222. + 10., info_cy + 33., 20., accent);
+    }
+
+    // Progress: where the track is, extrapolated from the last observation.
+    let position = media.map(|m| receiver_position(ui, m)).unwrap_or(0);
+    let length = media.map(|m| m.duration_ms).unwrap_or(0);
+    let (x0, x1) = (26., WIDTH - 26.);
+    let amp = ui.ease("np:wave", None, if playing { 3.6 } else { 0. }, 6., 0.02);
+    let phase = if ui.ui_motion {
+        crate::motion::phase(0.9)
+    } else {
+        0.
+    };
+    if playing && amp > 0. {
+        ui.mark_live();
+    }
+    components::wave_progress(
+        c,
+        x0,
+        263.,
+        x1 - x0,
+        components::progress(position, length),
+        accent,
+        phase,
+        amp,
+        true,
+        None,
+    );
+    c.text_mid(
+        x0,
+        281.,
+        80.,
+        &components::time(position),
+        Face::R11,
+        color::MUTED,
+    );
+    let remaining = format!("-{}", components::time(length.saturating_sub(position)));
+    c.text_mid_right(x1, 281., &remaining, Face::R11, color::MUTED);
+
+    // Transport: the buttons command the phone; without a media player (AVRCP) they are dim.
+    let cy = 322.;
+    let at = c.draw.len();
+    c.disc(240., cy, 25., color::TEXT);
+    if interactive {
+        c.mark_focus(at);
+    }
+    c.icon(
+        if playing {
+            Icon::PauseLarge
+        } else {
+            Icon::PlayLarge
+        },
+        241.,
+        cy,
+        26.,
+        color::INK,
+    );
+    let controls = if media.is_some() {
+        color::TEXT
+    } else {
+        color::DIM
+    };
+    c.icon(Icon::PrevLarge, 240. - 78., cy, 30., controls);
+    c.icon(Icon::NextLarge, 240. + 78., cy, 30., controls);
+    c.text_mid(x0, cy, 120., "Bluetooth Receiver", Face::R11, color::MUTED);
+    if let Some(note) = sleep_note(m) {
+        c.text_mid_right(x1, cy, &note, Face::R11, color::MUTED);
+    }
+}
+
+/// Where the phone's track is now: the observed place plus the time since the observation while
+/// the phone plays (the daemon publishes each observation; the player extrapolates, §7.2).
+fn receiver_position(ui: &Ui, media: &ReceiverMedia) -> u64 {
+    let advanced = if media.playing() {
+        ui.receiver_media_at
+            .get()
+            .map(|at| at.elapsed().as_millis() as u64)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    media.position_ms.saturating_add(advanced)
 }
 
 /// A running sleep timer as Now Playing says it: "Sleeps in 23 min", "Sleeps

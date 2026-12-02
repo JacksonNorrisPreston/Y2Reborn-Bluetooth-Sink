@@ -323,6 +323,78 @@ pub struct BluetoothView {
     pub problem: Option<String>,
     /// The name other devices list the player by; none hides System > About > Name (#217).
     pub name: Option<String>,
+    /// Receiver Mode's view; none while the radio is a source.
+    pub receiver: Option<ReceiverView>,
+}
+
+/// Receiver Mode as Settings and Now Playing show it: the connected phone, its stream and the
+/// adapter's visibility to phones.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReceiverView {
+    /// The connected phone's name (its address until BlueZ knows one).
+    pub phone: Option<String>,
+    /// The connected phone's address.
+    pub phone_address: Option<String>,
+    /// The phone's BlueZ device path (what a Disconnect addresses).
+    pub phone_path: Option<String>,
+    /// The codec the phone's stream negotiated ("SBC", "AAC").
+    pub codec: Option<String>,
+    /// The phone's A2DP stream is running.
+    pub streaming: bool,
+    /// The adapter is shown to phones (discoverable, pairable).
+    pub visible: bool,
+    /// The phone's media player (AVRCP), when it exposes one: the track, and whether it plays.
+    /// None is not an error — audio never depends on it.
+    pub media: Option<ReceiverMedia>,
+}
+
+/// The phone's media player as Now Playing shows it (AVRCP): one track and where it is. The
+/// position is as last observed; Now Playing extrapolates from the observation's moment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReceiverMedia {
+    /// The app that plays ("Spotify"), when the phone says.
+    pub app: String,
+    /// "playing", "paused", "stopped", "forward-seek", "reverse-seek".
+    pub status: String,
+    /// Where the track is, in milliseconds, as last observed.
+    pub position_ms: u64,
+    /// The track's length in milliseconds; zero: unknown.
+    pub duration_ms: u64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+}
+
+impl ReceiverMedia {
+    /// The phone is playing (the seek states count: audio is moving).
+    pub fn playing(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "playing" | "forward-seek" | "reverse-seek"
+        )
+    }
+
+    /// The two lines under the title: artist and album, each falling back to the phone's name.
+    pub fn lines(&self) -> (String, String) {
+        let artist = (!self.artist.is_empty()).then(|| self.artist.clone());
+        let album = (!self.album.is_empty()).then(|| self.album.clone());
+        (artist.unwrap_or_default(), album.unwrap_or_default())
+    }
+}
+
+impl BluetoothView {
+    /// A connected phone in Receiver Mode: what the receiver's pages and Now Playing need.
+    pub fn receiver_phone(&self) -> Option<&ReceiverView> {
+        self.receiver.as_ref().filter(|r| r.phone.is_some())
+    }
+}
+
+impl Ui {
+    /// A new phone media observation (track, status or position): the moment the receiver's
+    /// Now Playing extrapolates the position from.
+    pub fn note_receiver_media(&self) {
+        self.receiver_media_at.set(Some(Instant::now()));
+    }
 }
 
 /// Settings > Last.fm as the player knows it.
@@ -489,6 +561,9 @@ pub struct Ui {
     pub bluetooth: BluetoothView,
     /// Receiver Mode: a phone's stream is being bridged to the wired output.
     pub receiver_streaming: bool,
+    /// When the phone's media (track, status or position) was last observed: the anchor the
+    /// receiver's Now Playing extrapolates the position from.
+    pub(crate) receiver_media_at: std::cell::Cell<Option<Instant>>,
     pub radio: RadioView,
     pub lastfm: LastFmView,
     pub share: ShareView,

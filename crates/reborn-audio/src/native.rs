@@ -1195,7 +1195,14 @@ mod format_tests {
         assert_eq!(sink.write(&frames).unwrap(), 2);
         drop(sink);
         drop(log);
-        std::fs::remove_dir_all(directory).unwrap();
+        // The observer's writer can lag its drop by a moment: try a few times, and leave the
+        // directory to /tmp rather than fail a contract test on its own cleanup.
+        for _ in 0..5 {
+            if std::fs::remove_dir_all(&directory).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

@@ -1692,6 +1692,18 @@ impl MainLoop {
             let view = bluetooth_view(&s);
             let facts = s.diagnostic_facts();
             if view != rt.ui.bluetooth || facts != rt.model.platform.bluetooth_facts {
+                // A new media observation (track, status or position) re-anchors what the
+                // receiver's Now Playing extrapolates the position from.
+                let media = view.receiver.as_ref().and_then(|r| r.media.as_ref());
+                let was = rt
+                    .ui
+                    .bluetooth
+                    .receiver
+                    .as_ref()
+                    .and_then(|r| r.media.as_ref());
+                if media != was {
+                    rt.ui.note_receiver_media();
+                }
                 rt.ui.bluetooth = view;
                 rt.model.platform.bluetooth_facts = facts;
                 rt.dirty.mark_render();

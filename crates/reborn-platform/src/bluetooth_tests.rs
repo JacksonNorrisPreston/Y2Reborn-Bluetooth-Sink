@@ -218,6 +218,141 @@ fn commands_name_devices_by_address_and_codecs_by_label() {
 }
 
 #[test]
+fn a_receiver_state_with_its_media_player_becomes_one_status() {
+    let mut state = daemon_state();
+    state.mode = radiod::Mode::Receiver;
+    state.devices[0].audio = false;
+    state.devices[0].sender = true;
+    state.devices[0].name = "Pixel 8".into();
+    state.devices[0].link = Link::Ready;
+    state.codec = None;
+    state.receiver = Some(radiod::Receiver {
+        discoverable: true,
+        pairable: true,
+        connected: Some("12:34:56:78:90:AB".into()),
+        codec: Some("SBC".into()),
+        pcm: Some("/org/bluealsa/hci0/dev_12_34_56_78_90_AB/a2dpsnk/source".into()),
+        streaming: true,
+        generation: 7,
+        media: Some(radiod::Media {
+            name: Some("Spotify".into()),
+            status: "playing".into(),
+            position_ms: Some(21_674),
+            title: Some("house".into()),
+            artist: Some("Fisher".into()),
+            album: Some("1999".into()),
+            duration_ms: Some(246_398),
+            track_number: Some(3),
+            number_of_tracks: Some(12),
+        }),
+    });
+    let status = status_from(&state);
+    assert_eq!(status.mode, BluetoothMode::Receiver);
+    let receiver = status.receiver.clone().expect("receiver state");
+    assert_eq!(receiver.connected.as_deref(), Some("12:34:56:78:90:AB"));
+    assert!(receiver.streaming);
+    assert_eq!(receiver.generation, 7);
+    let media = receiver.media.expect("the phone's media");
+    assert_eq!(media.name.as_deref(), Some("Spotify"));
+    assert_eq!(media.status, "playing");
+    assert!(media.playing());
+    assert_eq!(media.position_ms, Some(21_674));
+    assert_eq!(media.title.as_deref(), Some("house"));
+    assert_eq!(media.artist.as_deref(), Some("Fisher"));
+    assert_eq!(media.album.as_deref(), Some("1999"));
+    assert_eq!(media.duration_ms, Some(246_398));
+    assert_eq!(media.track_number, Some(3));
+    assert_eq!(media.number_of_tracks, Some(12));
+    // The radio plays no source stream in Receiver Mode, whatever PCMs are listed.
+    assert_eq!(
+        status.playback_pcm("12:34:56:78:90:AB").err().as_deref(),
+        Some("Receiver Mode is on")
+    );
+    // Diagnostics carry the role, the phone and AVRCP.
+    let facts = status.diagnostic_facts();
+    let fact = |label: &str| facts.iter().find(|f| f.label == label).cloned();
+    assert_eq!(
+        fact("Mode").map(|f| f.value),
+        Some("Receiver".into()),
+        "{facts:?}"
+    );
+    assert_eq!(
+        fact("Phone").map(|f| f.value),
+        Some("Pixel 8 · SBC · streaming".into())
+    );
+    assert_eq!(
+        fact("AVRCP").map(|f| f.value),
+        Some("playing · house".into())
+    );
+    // A phone without a media player is a fact, not an error.
+    state.receiver.as_mut().expect("state").media = None;
+    let bare = status_from(&state);
+    assert!(bare.receiver.as_ref().expect("state").media.is_none());
+    let facts = bare.diagnostic_facts();
+    assert_eq!(
+        facts
+            .iter()
+            .find(|f| f.label == "AVRCP")
+            .map(|f| f.value.clone()),
+        Some("no media player".into())
+    );
+}
+
+#[test]
+fn receiver_commands_map_to_their_requests() {
+    let (_tx, commands) = sync_channel(1);
+    let (states, _rx) = sync_channel(1);
+    let (_a, wake_receiver) = UnixStream::pair().unwrap();
+    let client = Client {
+        log: observer(),
+        socket: "/nonexistent".into(),
+        commands,
+        wake_receiver,
+        states,
+        ui_wake: None,
+        last: Status::default(),
+        waiting: Vec::new(),
+        unsent: None,
+    };
+    assert_eq!(
+        client.request(Command::Mode(BluetoothMode::Receiver)),
+        Some(Request::Mode {
+            mode: radiod::Mode::Receiver,
+            persist: true
+        })
+    );
+    assert_eq!(
+        client.request(Command::Mode(BluetoothMode::Source)),
+        Some(Request::Mode {
+            mode: radiod::Mode::Source,
+            persist: true
+        })
+    );
+    assert_eq!(
+        client.request(Command::ReceiverPairing(false)),
+        Some(Request::ReceiverPairing { on: false })
+    );
+    for (action, request) in [
+        (
+            reborn_core::MediaAction::Toggle,
+            radiod::MediaAction::Toggle,
+        ),
+        (reborn_core::MediaAction::Next, radiod::MediaAction::Next),
+        (
+            reborn_core::MediaAction::Previous,
+            radiod::MediaAction::Previous,
+        ),
+        (reborn_core::MediaAction::Play, radiod::MediaAction::Play),
+        (reborn_core::MediaAction::Pause, radiod::MediaAction::Pause),
+    ] {
+        assert_eq!(
+            client.request(Command::Media(action)),
+            Some(Request::MediaControl { action: request })
+        );
+    }
+}
+
+#[test]
 fn a_daemon_that_is_away_keeps_the_owners_requests_for_later() {
     let (tx, commands) = sync_channel(4);
     let (states, _rx) = sync_channel(1);

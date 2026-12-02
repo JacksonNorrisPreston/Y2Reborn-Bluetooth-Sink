@@ -105,6 +105,54 @@ impl Runtime {
         Ok(())
     }
 
+    /// `Effect::BluetoothReceiver`: the mode switch. Turning it on stops local playback first
+    /// (the mode is explicit; the owner's music comes back paused when it is turned off).
+    /// Turning it off ends the bridge; the radio pages the preferred headset again.
+    pub(crate) fn on_bluetooth_receiver(&mut self) -> Result<(), String> {
+        let on = self.bt_state.mode != bluetooth::BluetoothMode::Receiver;
+        if on && self.model.playback == reborn_core::PlaybackState::Playing {
+            self.pause();
+        }
+        let mode = if on {
+            bluetooth::BluetoothMode::Receiver
+        } else {
+            bluetooth::BluetoothMode::Source
+        };
+        self.bluetooth
+            .as_ref()
+            .ok_or("Bluetooth unavailable")?
+            .commands
+            .try_send(bluetooth::Command::Mode(mode))
+            .map_err(|_| "Bluetooth busy")?;
+        self.ui.flash(if on {
+            "Bluetooth receiver is on"
+        } else {
+            "Bluetooth receiver is off"
+        });
+        Ok(())
+    }
+
+    /// `Effect::BluetoothReceiverVisible`: show the player to phones again, or hide it.
+    pub(crate) fn on_bluetooth_receiver_visible(&mut self) -> Result<(), String> {
+        let on = !self
+            .bt_state
+            .receiver
+            .as_ref()
+            .is_some_and(|r| r.discoverable);
+        self.bluetooth
+            .as_ref()
+            .ok_or("Bluetooth unavailable")?
+            .commands
+            .try_send(bluetooth::Command::ReceiverPairing(on))
+            .map_err(|_| "Bluetooth busy")?;
+        self.ui.flash(if on {
+            "This player is visible to phones"
+        } else {
+            "This player is hidden from phones"
+        });
+        Ok(())
+    }
+
     /// `Effect::ForgetAllBluetooth`.
     pub(crate) fn on_forget_all_bluetooth(&mut self) -> Result<(), String> {
         let worker = self.bluetooth.as_ref().ok_or("Bluetooth unavailable")?;

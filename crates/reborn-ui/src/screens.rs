@@ -74,6 +74,10 @@ fn native_screen(
     match m.screen {
         Screen::Lyrics => crate::lyrics::draw(c, ui, m),
         Screen::WhatsNew => crate::whats_new::draw(c, ui),
+        // A connected phone in Receiver Mode owns Now Playing: what plays is its stream.
+        Screen::NowPlaying if ui.bluetooth.receiver_phone().is_some() => {
+            views_playing::receiver_now_playing(c, ui, m, interactive)
+        }
         Screen::NowPlaying if m.current().is_some_and(Track::is_video) => {
             if let Some(film) = m.current() {
                 crate::views_videos::now_playing(c, ui, m, film);
@@ -258,6 +262,11 @@ pub(crate) fn skin_layout<'s>(
     // The Last.fm sign-in code is Reborn's own drawing in every skin: a
     // generic page layout would show its text without the code.
     if m.screen == Screen::LastFm && ui.lastfm.approval.is_some() {
+        return None;
+    }
+    // So is the receiver's Now Playing: a skin's Now Playing layout reads the
+    // local track, and the phone's track is not one.
+    if m.screen == Screen::NowPlaying && ui.bluetooth.receiver_phone().is_some() {
         return None;
     }
     // So is Wi-Fi Share's address with its code, and the drawing of the player's buttons.
@@ -830,6 +839,7 @@ fn title_for(m: &AppModel, screen: Screen, filter: &str) -> String {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Playlist".into()),
         Screen::Bluetooth if filter == crate::pages::BT_CODECS => "Sound Quality".into(),
+        Screen::Bluetooth if filter == crate::pages::BT_RECEIVER => "Bluetooth Receiver".into(),
         Screen::Bluetooth => "Bluetooth".into(),
         Screen::PcTransfer => "Computer".into(),
         Screen::SettingsAudio => "Sound".into(),

@@ -41,6 +41,8 @@ pub enum SleepProblem {
     QualificationPending,
     ChargerActive,
     PlaybackActive,
+    /// A phone is connected to or streaming through the receiver: the radio must stay up.
+    ReceiverActive,
     Busy,
     DifferentBoot,
     RestorationFailed,
@@ -158,6 +160,13 @@ pub fn headset_hold_since(
         return None;
     }
     kept.or(paused_at).or(Some(now))
+}
+
+/// Receiver Mode's sleep hold: a connected or streaming phone keeps the player awake — asleep,
+/// the radio is off and the phone's stream dies. Receiver Mode with no phone, or a phone that is
+/// only paired, sleeps as usual (the phone cannot wake the player in this iteration).
+pub fn receiver_holds_sleep(receiver_mode: bool, connected: bool, streaming: bool) -> bool {
+    receiver_mode && (connected || streaming)
 }
 
 /// A running Wi-Fi radio owns the APDMA and BTIF clocks, which keeps CPU0 out of
@@ -718,6 +727,7 @@ mod tests {
         for problem in [
             None,
             Some(SleepProblem::PlaybackActive),
+            Some(SleepProblem::ReceiverActive),
             Some(SleepProblem::Busy),
             Some(SleepProblem::Other),
         ] {
@@ -812,6 +822,19 @@ mod tests {
             headset_hold_since(true, None, Some(again), again),
             Some(again)
         );
+    }
+
+    #[test]
+    fn receiver_mode_holds_sleep_only_while_a_phone_is_there() {
+        // The phone's stream dies with the radio: a connected or streaming phone holds.
+        assert!(receiver_holds_sleep(true, true, false));
+        assert!(receiver_holds_sleep(true, false, true));
+        assert!(receiver_holds_sleep(true, true, true));
+        // Receiver Mode alone (waiting for a phone) and a phone that only paired do not.
+        assert!(!receiver_holds_sleep(true, false, false));
+        // Source Mode never holds through the receiver: the source role has its own rules.
+        assert!(!receiver_holds_sleep(false, true, false));
+        assert!(!receiver_holds_sleep(false, true, true));
     }
 }
 

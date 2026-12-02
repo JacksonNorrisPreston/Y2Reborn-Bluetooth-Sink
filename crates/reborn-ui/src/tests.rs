@@ -2938,6 +2938,183 @@ fn bluetooth_codec_row_only_appears_with_a_real_choice() {
     );
 }
 
+/// Receiver Mode as the player shows it: a phone connected and streaming, with its media player.
+fn receiver(phone: Option<&str>) -> ReceiverView {
+    let media = phone.is_some().then(|| ReceiverMedia {
+        app: "Spotify".into(),
+        status: "playing".into(),
+        position_ms: 21_674,
+        duration_ms: 246_398,
+        title: "Fake Song 2".into(),
+        artist: "Fake Artist".into(),
+        album: "Fake Album".into(),
+    });
+    ReceiverView {
+        phone: phone.map(str::to_owned),
+        phone_address: phone.map(|_| "12:34:56:78:90:AB".into()),
+        phone_path: phone.map(|_| "/org/bluez/hci0/dev_12_34_56_78_90_AB".into()),
+        codec: phone.map(|_| "SBC".into()),
+        streaming: phone.is_some(),
+        visible: true,
+        media,
+    }
+}
+
+/// The Bluetooth page with Receiver Mode on and a phone connected.
+fn receiver_bluetooth() -> BluetoothView {
+    let mut view = radio_bluetooth();
+    view.receiver = Some(receiver(Some("Pixel 8")));
+    view
+}
+
+#[test]
+fn the_bluetooth_page_summarises_the_receiver_and_hides_the_source_rows() {
+    let mut ui = radios();
+    ui.bluetooth = receiver_bluetooth();
+    let mut m = app(Screen::Bluetooth);
+    // Receiver Mode: the radio is not a source, so the device list, the search
+    // and Sound Quality hide; the switch and the receiver's own row stay.
+    let rows = ui.rows(&m, &m.library.tracks);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1].label, "Bluetooth Receiver");
+    assert_eq!(rows[1].secondary, "Streaming: Pixel 8");
+    // Selecting the row opens the receiver's own page, not a toggle.
+    assert_eq!(m.navigation.filter, "");
+    assert_eq!(
+        select_key(&mut ui, &mut m, "bt_receiver"),
+        Effect::None,
+        "the row navigates"
+    );
+    assert_eq!(m.navigation.filter, pages::BT_RECEIVER);
+    // Back on the Bluetooth page: waiting, with no phone yet, the same row says so.
+    m.navigation.filter = String::new();
+    ui.bluetooth.receiver = Some(receiver(None));
+    let rows = ui.rows(&m, &m.library.tracks);
+    assert_eq!(rows[1].secondary, "Waiting for a phone");
+}
+
+#[test]
+fn the_receiver_page_switches_the_mode_the_visibility_and_the_phone() {
+    let mut ui = radios();
+    ui.bluetooth = receiver_bluetooth();
+    let mut m = app(Screen::Bluetooth);
+    m.navigation.filter = pages::BT_RECEIVER.into();
+    let rows = ui.rows(&m, &m.library.tracks);
+    let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "receiver_mode",
+            "receiver_visible",
+            "receiver_phone",
+            "receiver_disconnect",
+            "receiver_media"
+        ]
+    );
+    assert_eq!(rows[0].secondary, "On");
+    assert_eq!(rows[1].secondary, "Y2Linux");
+    assert_eq!(rows[2].label, "Pixel 8");
+    assert_eq!(rows[2].secondary, "SBC · Streaming");
+    assert_eq!(rows[4].secondary, "Fake Song 2 · Fake Artist");
+    assert_eq!(
+        select_key(&mut ui, &mut m, "receiver_mode"),
+        Effect::BluetoothReceiver
+    );
+    assert_eq!(
+        select_key(&mut ui, &mut m, "receiver_visible"),
+        Effect::BluetoothReceiverVisible
+    );
+    assert_eq!(
+        select_key(&mut ui, &mut m, "receiver_disconnect"),
+        Effect::BluetoothDevice {
+            path: "/org/bluez/hci0/dev_12_34_56_78_90_AB".into(),
+            operation: "disconnect".into()
+        }
+    );
+    // The phone row and the media row are facts, not buttons.
+    assert_eq!(select_key(&mut ui, &mut m, "receiver_phone"), Effect::None);
+    assert_eq!(select_key(&mut ui, &mut m, "receiver_media"), Effect::None);
+    // Off: the page is the switch alone.
+    ui.bluetooth.receiver = None;
+    let rows = ui.rows(&m, &m.library.tracks);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].secondary, "Off");
+}
+
+#[test]
+fn receiver_now_playing_shows_the_phones_track_without_a_local_one() {
+    let mut ui = radios();
+    ui.bluetooth = receiver_bluetooth();
+    let mut m = app(Screen::NowPlaying);
+    m.queue.clear();
+    assert!(m.current().is_none(), "no local track");
+    let quads = ui.draw(&m, &m.library.tracks, false);
+    let text = drawn_text(&quads);
+    assert!(text.contains("Fake Song 2"), "{text}");
+    assert!(text.contains("Fake Artist"), "{text}");
+    assert!(text.contains("Bluetooth Receiver"), "{text}");
+    assert!(text.contains("SBC"), "{text}");
+    // A phone without a media player still has its Now Playing: the phone, and no track info.
+    ui.bluetooth.receiver = Some(ReceiverView {
+        phone: Some("Pixel 8".into()),
+        phone_address: Some("12:34:56:78:90:AB".into()),
+        phone_path: Some("/org/bluez/hci0/dev_12_34_56_78_90_AB".into()),
+        codec: Some("SBC".into()),
+        streaming: true,
+        visible: true,
+        media: None,
+    });
+    let quads = ui.draw(&m, &m.library.tracks, false);
+    let text = drawn_text(&quads);
+    assert!(text.contains("Playing from Pixel"), "{text}");
+    assert!(text.contains("No track info"), "{text}");
+}
+
+#[test]
+fn a_connected_phone_owns_the_transport_buttons() {
+    let mut ui = radios();
+    ui.bluetooth = receiver_bluetooth();
+    let mut m = app(Screen::NowPlaying);
+    // Toggle from the phone's playing status, one command per held step.
+    assert_eq!(
+        ui.model_action(&mut m, Action::PlayPause),
+        Effect::BluetoothMedia(reborn_core::MediaAction::Toggle)
+    );
+    assert_eq!(
+        ui.model_action(&mut m, Action::NextTrack),
+        Effect::BluetoothMedia(reborn_core::MediaAction::Next)
+    );
+    assert_eq!(
+        ui.model_action(&mut m, Action::PreviousTrack),
+        Effect::BluetoothMedia(reborn_core::MediaAction::Previous)
+    );
+    assert_eq!(
+        ui.model_action(&mut m, Action::SeekForward),
+        Effect::BluetoothMedia(reborn_core::MediaAction::Next)
+    );
+    assert_eq!(
+        ui.model_action(&mut m, Action::SeekBackward),
+        Effect::BluetoothMedia(reborn_core::MediaAction::Previous)
+    );
+    // The volume stays the wired output's own.
+    assert_eq!(
+        ui.model_action(&mut m, Action::VolumeUp),
+        Effect::AdjustVolume(2)
+    );
+    // No phone: the transport is the local player's again.
+    ui.bluetooth.receiver = Some(receiver(None));
+    assert_eq!(
+        ui.model_action(&mut m, Action::PlayPause),
+        Effect::TogglePlayback
+    );
+    // Source Mode: nothing changes for the local player.
+    ui.bluetooth.receiver = None;
+    assert_eq!(
+        ui.model_action(&mut m, Action::NextTrack),
+        Effect::NextTrack
+    );
+}
+
 #[test]
 fn a_saved_device_can_stop_connecting_by_itself() {
     // Y2Reborn #78: a TV that is always on should stay paired without taking the audio.
@@ -2980,11 +3157,14 @@ fn bluetooth_device_states_and_select_actions() {
     let mut m = app(Screen::Bluetooth);
     m.output = AudioOutput::Bluetooth("AA".into());
     let rows = ui.rows(&m, &m.library.tracks);
+    // The receiver row sits under the radio's own switch; the devices follow it.
+    assert_eq!(rows[1].label, "Bluetooth Receiver");
+    assert_eq!(rows[1].secondary, "Off");
     // State only; the codec is on Sound > Output (UI v4).
-    assert_eq!(rows[1].secondary, "Connected");
+    assert_eq!(rows[2].secondary, "Connected");
     // A Connect waiting for the automatic reconnect is not shown as idle.
-    assert_eq!(rows[2].secondary, "Connecting…");
-    assert_eq!(rows[3].secondary, "Not paired");
+    assert_eq!(rows[3].secondary, "Connecting…");
+    assert_eq!(rows[4].secondary, "Not paired");
     assert_eq!(
         select_key(&mut ui, &mut m, "bt_device:/bt/new"),
         Effect::BluetoothDevice {
@@ -3698,6 +3878,7 @@ fn sleep_and_screen_off_are_distinct_product_actions_with_recoverable_refusal() 
         (SleepProblem::QualificationPending, "turned off the screen"),
         (SleepProblem::ChargerActive, "charger disconnected"),
         (SleepProblem::PlaybackActive, "Pause music"),
+        (SleepProblem::ReceiverActive, "phone is connected"),
     ] {
         m.platform.snapshot.sleep.problem = Some(problem);
         assert!(visible_text(&ui, &m).contains(wording));

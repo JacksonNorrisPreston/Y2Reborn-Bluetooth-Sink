@@ -1693,6 +1693,13 @@ pub enum Effect {
     },
     /// The name other devices list the player by; empty: the standard name (#217).
     BluetoothName(String),
+    /// Receiver Mode's switch: the radio becomes the A2DP sink a phone plays to (local playback
+    /// stops on the player's side). The runtime sends the mode it wants from the current state.
+    BluetoothReceiver,
+    /// Receiver Mode's visibility: show the player to phones again, or hide it.
+    BluetoothReceiverVisible,
+    /// A transport command for the connected phone (AVRCP).
+    BluetoothMedia(MediaAction),
     Output(AudioOutput),
     ConfirmPairing(bool),
     ScreenSleep,

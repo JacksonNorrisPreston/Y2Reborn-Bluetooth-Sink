@@ -21,6 +21,9 @@ pub fn screen(c: &mut Canvas, ui: &Ui, m: &AppModel, tracks: &[Track], interacti
         Screen::Bluetooth if m.navigation.filter == pages::BT_CODECS => {
             group_page(c, ui, m, &page, focus, interactive, 38.)
         }
+        Screen::Bluetooth if m.navigation.filter == pages::BT_RECEIVER => {
+            group_page(c, ui, m, &page, focus, interactive, 38.)
+        }
         Screen::Bluetooth => radio(c, ui, m, &page, focus, interactive, Radio::Bluetooth),
         Screen::Output => output(c, ui, &page, focus, interactive),
         Screen::Equalizer if m.navigation.filter.is_empty() => {

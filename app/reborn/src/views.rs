@@ -122,7 +122,13 @@ pub(crate) fn bluetooth_view(s: &bluetooth::Status) -> BluetoothView {
                 paired: d.paired,
                 bonded: d.bonded,
                 connected: d.connected,
-                audio_ready: s.pcms.iter().any(|pcm| pcm.is_a2dp_playback_for(&d.path)),
+                // In Receiver Mode the phone's readiness is its capture stream; in Source Mode
+                // it is the playback stream (the plan's §6.3 — never the other side's).
+                audio_ready: if s.mode == bluetooth::BluetoothMode::Receiver {
+                    s.pcms.iter().any(|pcm| pcm.is_a2dp_capture_for(&d.path))
+                } else {
+                    s.pcms.iter().any(|pcm| pcm.is_a2dp_playback_for(&d.path))
+                },
                 codec: s.active_codec(&d.path),
                 connecting: s.waiting.as_deref() == Some(d.path.as_str()),
                 auto_connect: d.auto_connect,
@@ -137,6 +143,49 @@ pub(crate) fn bluetooth_view(s: &bluetooth::Status) -> BluetoothView {
         // The radio daemon words its failures for the owner.
         problem: s.error.clone(),
         name: s.name.clone(),
+        receiver: s.receiver.as_ref().map(|r| receiver_view(s, r)),
+    }
+}
+
+/// Receiver Mode as the player shows it: the connected phone by name, its stream, the adapter's
+/// visibility and the phone's media player (AVRCP) when it has one.
+fn receiver_view(s: &bluetooth::Status, r: &bluetooth::ReceiverState) -> ReceiverView {
+    let phone = r.connected.as_ref().map(|address| {
+        s.devices
+            .iter()
+            .find(|d| d.address.eq_ignore_ascii_case(address))
+            .map(|d| {
+                (
+                    if d.name.is_empty() {
+                        d.address.clone()
+                    } else {
+                        d.name.clone()
+                    },
+                    d.path.clone(),
+                )
+            })
+            .unwrap_or_else(|| (address.clone(), String::new()))
+    });
+    let (phone, phone_path) = match phone {
+        Some((name, path)) => (Some(name), Some(path)),
+        None => (None, None),
+    };
+    ReceiverView {
+        phone,
+        phone_address: r.connected.clone(),
+        phone_path,
+        codec: r.codec.clone(),
+        streaming: r.streaming,
+        visible: r.discoverable,
+        media: r.media.as_ref().map(|m| ReceiverMedia {
+            app: m.name.clone().unwrap_or_default(),
+            status: m.status.clone(),
+            position_ms: u64::from(m.position_ms.unwrap_or(0)),
+            duration_ms: u64::from(m.duration_ms.unwrap_or(0)),
+            title: m.title.clone().unwrap_or_default(),
+            artist: m.artist.clone().unwrap_or_default(),
+            album: m.album.clone().unwrap_or_default(),
+        }),
     }
 }
 

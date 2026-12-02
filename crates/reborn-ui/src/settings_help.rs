@@ -69,6 +69,37 @@ const HELP: &[Help] = &[
          support, and is the right choice for most people.",
     ),
     help(
+        "bt_receiver",
+        "Receiver Mode: the mode's page and its switch.",
+        "",
+    ),
+    help(
+        "receiver_mode",
+        "Let a phone play its music to this player.",
+        "Bluetooth Receiver turns the player into a Bluetooth speaker: a phone connects from its \
+         own Bluetooth menu and its music plays through the headphone jack, with your volume, \
+         balance and EQ. Local playback stops while it is on and comes back paused when it is \
+         turned off.",
+    ),
+    help(
+        "receiver_visible",
+        "Whether phones that don't know the player can find and pair with it.",
+        "While Receiver Mode is on the player stays visible to phones, so you can connect at any \
+         time. Hide it to stay out of other people's Bluetooth lists; phones already paired \
+         still connect.",
+    ),
+    help("receiver_phone", "The phone connected to the player.", ""),
+    help(
+        "receiver_disconnect",
+        "End the phone's connection; it can connect again whenever it wants.",
+        "",
+    ),
+    help(
+        "receiver_media",
+        "The track the phone is playing, when it says.",
+        "",
+    ),
+    help(
         "codec_preference",
         "Which codec to use. Auto picks the best one the headphones support.",
         "Auto lets the player and the headphones agree on the best codec they share. Choose a \
@@ -410,7 +441,7 @@ pub(crate) fn explained(m: &AppModel) -> bool {
         | Screen::SettingsLibrary
         | Screen::Maintenance
         | Screen::About => true,
-        Screen::Bluetooth => m.navigation.filter == crate::pages::BT_CODECS,
+        Screen::Bluetooth => !m.navigation.filter.is_empty(),
         Screen::Update => m.navigation.filter.is_empty(),
         _ => false,
     }
@@ -663,6 +694,7 @@ mod tests {
             (Screen::Maintenance, ""),
             (Screen::About, ""),
             (Screen::Bluetooth, crate::pages::BT_CODECS),
+            (Screen::Bluetooth, crate::pages::BT_RECEIVER),
         ];
         for &(screen, filter) in pages {
             m.screen = screen;

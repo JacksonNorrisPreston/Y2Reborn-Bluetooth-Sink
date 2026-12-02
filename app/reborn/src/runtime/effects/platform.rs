@@ -62,6 +62,16 @@ impl Runtime {
                 };
                 return Ok(());
             }
+            // Defence in depth (§8): a connected or streaming phone keeps the player awake
+            // even if a sleep request arrives from a path the idle guard missed.
+            if crate::receiver_holds_sleep_off(&self.bt_state) {
+                self.model.platform.snapshot.sleep = SleepState {
+                    phase: SleepPhase::SleepRefused,
+                    problem: Some(SleepProblem::ReceiverActive),
+                    ..Default::default()
+                };
+                return Ok(());
+            }
             // A pause held in place keeps the sink, and its activity
             // lease, open: give it back first so the platform's lock
             // check passes (Play then restarts at the same place).

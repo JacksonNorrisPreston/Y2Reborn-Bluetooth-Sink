@@ -6,6 +6,23 @@ impl Ui {
     /// Restore it before the caller executes effects; never clone every Track
     /// merely to satisfy disjoint borrowing of navigation and the library.
     pub fn model_action(&mut self, model: &mut AppModel, action: Action) -> Effect {
+        // A connected phone in Receiver Mode owns the transport (the plan's §7.3): the buttons
+        // command the phone (AVRCP) — local playback is stopped anyway, and a held
+        // Previous/Next forwards one command per step, never a local seek.
+        if self.bluetooth.receiver_phone().is_some() {
+            match action {
+                Action::PlayPause => {
+                    return Effect::BluetoothMedia(reborn_core::MediaAction::Toggle)
+                }
+                Action::PreviousTrack | Action::SeekBackward => {
+                    return Effect::BluetoothMedia(reborn_core::MediaAction::Previous)
+                }
+                Action::NextTrack | Action::SeekForward => {
+                    return Effect::BluetoothMedia(reborn_core::MediaAction::Next)
+                }
+                _ => {}
+            }
+        }
         let tracks = std::mem::take(&mut model.library.tracks);
         let effect = self.action(model, &tracks, action);
         model.library.tracks = tracks;

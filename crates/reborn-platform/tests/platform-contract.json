@@ -172,7 +172,7 @@
      "experimental": false,
      "implemented": true,
      "qualified": false,
-     "reason": "Receiver Mode plumbing: the mode switch, the sink profile and the state are in the daemon; the Reborn capture bridge and physical qualification are later phases of the plan",
+     "reason": "The mode switch, the sink profile, AVRCP metadata and controls, and the audible Reborn bridge are in; the physical soak (the plan's phase 4) is what qualifies it",
      "sink_codecs": [
       "SBC",
       "AAC"
@@ -890,7 +890,7 @@
      "experimental": false,
      "implemented": true,
      "qualified": false,
-     "reason": "Receiver Mode plumbing: the mode switch, the sink profile and the state are in the daemon; the Reborn capture bridge and physical qualification are later phases of the plan",
+     "reason": "The mode switch, the sink profile, AVRCP metadata and controls, and the audible Reborn bridge are in; the physical soak (the plan's phase 4) is what qualifies it",
      "sink_codecs": [
       "SBC",
       "AAC"
@@ -1800,7 +1800,7 @@
      "experimental": false,
      "implemented": true,
      "qualified": false,
-     "reason": "Receiver Mode plumbing: the mode switch, the sink profile and the state are in the daemon; the Reborn capture bridge and physical qualification are later phases of the plan",
+     "reason": "The mode switch, the sink profile, AVRCP metadata and controls, and the audible Reborn bridge are in; the physical soak (the plan's phase 4) is what qualifies it",
      "sink_codecs": [
       "SBC",
       "AAC"

@@ -63,8 +63,55 @@ pub enum BluetoothMode {
     Receiver,
 }
 
+impl BluetoothMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            BluetoothMode::Source => "Source",
+            BluetoothMode::Receiver => "Receiver",
+        }
+    }
+}
+
+/// The phone's media player (AVRCP) as the daemon published it: the track the phone plays,
+/// where it is, and whether it plays. The position is as of the observation; the player
+/// extrapolates between them.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Media {
+    /// The app that plays ("Spotify"), when the phone says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// "playing", "paused", "stopped", "forward-seek", "reverse-seek".
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    /// The track's length in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number_of_tracks: Option<u32>,
+}
+
+impl Media {
+    /// Whether the phone is playing (the seek states count as playing: audio moves).
+    pub fn playing(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "playing" | "forward-seek" | "reverse-seek"
+        )
+    }
+}
+
 /// Receiver Mode as the daemon holds it (its plan §3.3): the connected phone,
-/// its capture stream and the adapter's visibility. Absent in Source Mode.
+/// its capture stream, the adapter's visibility and the phone's media player (AVRCP), when it
+/// has one. Absent in Source Mode.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReceiverState {
     pub discoverable: bool,
@@ -77,6 +124,9 @@ pub struct ReceiverState {
     pub pcm: Option<String>,
     pub streaming: bool,
     pub generation: u64,
+    /// The phone's media player, when it exposes one (audio never depends on it).
+    #[serde(default)]
+    pub media: Option<Media>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -113,6 +163,10 @@ pub struct Status {
 
 impl Status {
     pub fn playback_pcm(&self, address: &str) -> Result<BluetoothPcm, String> {
+        if self.mode != BluetoothMode::Source {
+            // The radio plays no source stream in Receiver Mode (the phone sends instead).
+            return Err("Receiver Mode is on".into());
+        }
         let device = self
             .devices
             .iter()
@@ -214,7 +268,55 @@ impl Status {
             Fact::new("Powered", yes(self.powered)),
             Fact::new("Audio service", yes(self.bluealsa)),
             Fact::new("Radio daemon", self.service.clone()),
+            Fact::new("Mode", self.mode.label()),
         ];
+        if let Some(receiver) = &self.receiver {
+            facts.push(Fact::new(
+                "Receiver visible",
+                if receiver.discoverable {
+                    if receiver.pairable {
+                        "discoverable · pairable"
+                    } else {
+                        "discoverable"
+                    }
+                } else {
+                    "hidden"
+                },
+            ));
+            if let Some(address) = &receiver.connected {
+                let name = self
+                    .devices
+                    .iter()
+                    .find(|d| d.address.eq_ignore_ascii_case(address))
+                    .map(|d| d.name.clone())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| address.clone());
+                facts.push(Fact::new(
+                    "Phone",
+                    format!(
+                        "{name} · {} · {}",
+                        receiver.codec.as_deref().unwrap_or("no codec"),
+                        if receiver.streaming {
+                            "streaming"
+                        } else {
+                            "connected"
+                        }
+                    ),
+                ));
+            }
+            if let Some(media) = &receiver.media {
+                facts.push(Fact::new(
+                    "AVRCP",
+                    format!(
+                        "{} · {}",
+                        media.status,
+                        media.title.as_deref().unwrap_or("no track")
+                    ),
+                ));
+            } else {
+                facts.push(Fact::new("AVRCP", "no media player"));
+            }
+        }
         for d in self.devices.iter().filter(|d| d.paired || d.connected) {
             facts.push(Fact::new(
                 d.name.clone(),
@@ -719,6 +821,17 @@ fn status_from(state: &radiod::Bluetooth) -> Status {
             pcm: r.pcm.clone(),
             streaming: r.streaming,
             generation: r.generation,
+            media: r.media.as_ref().map(|m| Media {
+                name: m.name.clone(),
+                status: m.status.clone(),
+                position_ms: m.position_ms,
+                title: m.title.clone(),
+                artist: m.artist.clone(),
+                album: m.album.clone(),
+                duration_ms: m.duration_ms,
+                track_number: m.track_number,
+                number_of_tracks: m.number_of_tracks,
+            }),
         }),
         pcms: state.pcms.iter().map(pcm_from).collect(),
         codec_policy: state
