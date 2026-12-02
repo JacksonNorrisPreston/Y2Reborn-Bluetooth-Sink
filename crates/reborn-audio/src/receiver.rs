@@ -287,11 +287,6 @@ fn run(
     };
     let (rate, format) = (stream.rate(), stream.format());
     let in_frame = format.bytes_per_frame();
-    let out_frame = PcmFormat::S32LE.bytes_per_frame();
-    let mut processor = match PcmProcessor::new(rate, format, WIRED_RATE, PcmFormat::S32LE, &dsp) {
-        Ok(processor) => processor,
-        Err(error) => return ended(Event::WiredFailed(error)),
-    };
     log.emit(
         Level::Info,
         "receiver",
@@ -311,6 +306,14 @@ fn run(
     let high = frames(rate, tuning.high);
 
     let mut wired: Option<Box<dyn AudioSink>> = None;
+    // The processor and its output-domain buffers, built when the wired sink
+    // opens from ITS actual format and rate: the DAC may fall back from the
+    // preferred S32_LE to S16_LE (the wired path is 16-bit on this player),
+    // and the processor's output must match what the sink writes. A pause
+    // releases the sink; the resume rebuilds these for the new one.
+    let mut processor: Option<PcmProcessor> = None;
+    let mut out_frame = 0usize;
+    let mut out_buf: Vec<u8> = Vec::new();
     // The wheel's gain, applied the moment the wired output exists (the
     // wheel moves while a phone is merely connected too).
     let mut gain: Option<(i32, i32)> = None;
@@ -321,7 +324,6 @@ fn run(
     let mut ppm: i64 = 0;
     let (mut underruns, mut drops) = (0u64, 0u64);
     let mut capture_buf = vec![0u8; 2048 * in_frame];
-    let mut out_buf = vec![0u8; 4096 * out_frame];
     let mut carry: Vec<u8> = Vec::new();
     // The capture retry's backoff: 200 ms, 500 ms, 1 s, then 2 s repeating
     // (the plan's §5.2: the phone stays connected while this runs).
@@ -416,8 +418,37 @@ fn run(
                     if let Some((left, right)) = gain {
                         let _ = opened.set_hardware_gain(left, right);
                     }
-                    wired = Some(opened);
-                    let _ = events.send(Event::Streaming);
+                    // The processor's output is what THIS sink writes: the
+                    // wired DAC may have fallen back from the preferred
+                    // 32-bit to its 16-bit path (the playback's plan allows
+                    // the same), and a processor that disagrees with the
+                    // sink's frame size corrupts the stream.
+                    let params = opened.parameters();
+                    let out_format = match params.format {
+                        PcmFormat::S16LE | PcmFormat::S24LE | PcmFormat::S32LE => params.format,
+                    };
+                    match PcmProcessor::new(rate, format, params.rate, out_format, &dsp) {
+                        Ok(built) => {
+                            out_frame = out_format.bytes_per_frame();
+                            out_buf = vec![0u8; 4096 * out_frame];
+                            processor = Some(built);
+                            wired = Some(opened);
+                            let _ = events.send(Event::Streaming);
+                        }
+                        Err(error) => {
+                            wired_retry_at = Instant::now() + tuning.wired_retry;
+                            log.emit(
+                                Level::Error,
+                                "receiver",
+                                "receiver_processor",
+                                &error,
+                                Some(correlation),
+                                json!({"error": error, "out_format": out_format.as_str(),
+                                       "out_rate": params.rate}),
+                            );
+                            let _ = events.send(Event::WiredFailed(error));
+                        }
+                    }
                 }
                 Err(error) => {
                     wired_retry_at = Instant::now() + tuning.wired_retry;
@@ -439,14 +470,14 @@ fn run(
         // 3. The stream flows: the ring drains into the processor (only while
         // the output is not backed up), whose equalized and resampled frames
         // go to the wired output until it is full.
-        if wired.is_some() && carry.is_empty() && !ring.is_empty() {
-            let take = (2048 * in_frame).min(ring.len());
-            let chunk: Vec<u8> = ring.drain(..take).collect();
-            if let Err(error) = processor.push(&chunk) {
-                return ended(Event::WiredFailed(error));
+        if let (Some(sink), Some(processor)) = (wired.as_mut(), processor.as_mut()) {
+            if carry.is_empty() && !ring.is_empty() {
+                let take = (2048 * in_frame).min(ring.len());
+                let chunk: Vec<u8> = ring.drain(..take).collect();
+                if let Err(error) = processor.push(&chunk) {
+                    return ended(Event::WiredFailed(error));
+                }
             }
-        }
-        if let Some(sink) = wired.as_mut() {
             loop {
                 match processor.pull(&mut out_buf) {
                     Ok(0) => break,
@@ -460,6 +491,8 @@ fn run(
                 }
             }
             if !carry.is_empty() {
+                // The write returns whole frames OF THE SINK'S FORMAT — the
+                // same frame size the processor outputs and carry holds.
                 match sink.write(&carry) {
                     Ok(written) => {
                         carry.drain(..written * out_frame);
@@ -475,7 +508,10 @@ fn run(
         if ring.is_empty() && carry.is_empty() && wired.is_some() {
             if last_data.elapsed() > tuning.pause_grace {
                 wired = None;
-                let _ = processor.flush();
+                if let Some(processor) = processor.as_mut() {
+                    let _ = processor.flush();
+                }
+                processor = None;
                 log.emit(
                     Level::Info,
                     "receiver",
@@ -497,16 +533,20 @@ fn run(
 
         // 5. The drift control: the ring's fill against its target becomes a
         // ratio correction, applied over the next second of output.
-        if wired.is_some() && last_check.elapsed() >= tuning.drift_check {
+        if processor.is_some() && last_check.elapsed() >= tuning.drift_check {
             last_check = Instant::now();
             let fill = (ring.len() / in_frame) as i64;
             let error_ms = (fill - target as i64) * 1000 / rate.max(1) as i64;
             let wanted = (error_ms * tuning.ppm_per_ms).clamp(-tuning.max_ppm, tuning.max_ppm);
             let step = (wanted - ppm).clamp(-tuning.slew_ppm, tuning.slew_ppm);
             ppm += step;
-            let distance = frames(WIRED_RATE, Duration::from_secs(1)) as u32;
+            let out_rate = wired
+                .as_ref()
+                .map(|sink| sink.parameters().rate)
+                .unwrap_or(WIRED_RATE);
+            let distance = frames(out_rate, Duration::from_secs(1)) as u32;
             let delta = (ppm * distance as i64 / 1_000_000) as i32;
-            let _ = processor.compensate(delta, distance);
+            let _ = processor.as_mut().map(|p| p.compensate(delta, distance));
         }
         if last_metric.elapsed() >= tuning.metric {
             last_metric = Instant::now();
@@ -653,7 +693,13 @@ mod tests {
 
     impl AudioSink for FakeSink {
         fn parameters(&self) -> crate::Parameters {
-            crate::Parameters::default()
+            // The wired sink's shape as the engine reads it at open: the
+            // rate and format the processor must output.
+            crate::Parameters {
+                rate: crate::WIRED_RATE,
+                format: PcmFormat::S32LE,
+                ..crate::Parameters::default()
+            }
         }
         fn write(&mut self, pcm: &[u8]) -> Result<usize, String> {
             if self.fail.load(Ordering::Relaxed) {
