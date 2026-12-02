@@ -14,6 +14,7 @@
   "adapter": null,
   "codec_inventory": null,
   "codec_settings": null,
+  "mode": "source",
   "mutually_usable": null,
   "negotiated_codec": null,
   "packet_loss": null,
@@ -315,11 +316,11 @@
  "record": {
   "boot_id": "boot-a",
   "build_id": "fixture-build",
-  "collection_duration_ns": 18456889,
+  "collection_duration_ns": 30169088,
   "evidence_level": "IMPLEMENTED",
   "failure": null,
   "kernel": "6.18.0-fixture",
-  "monotonic_ns": 137393275899656,
+  "monotonic_ns": 103313271046019,
   "parameters": {},
   "reborn_commit": "reborn",
   "result": "observed",
@@ -327,7 +328,7 @@
   "units": {
    "collection_duration": "ns"
   },
-  "wall_timestamp": "2026-10-30T23:25:37.176918+00:00",
+  "wall_timestamp": "2026-12-02T09:31:05.158043+00:00",
   "workload": "observation",
   "y2linux_commit": "linux-commit"
  },
@@ -346,12 +347,12 @@
   "sd_bus_parameters": null,
   "volumes": [
    {
-    "available_bytes": 11256627200,
-    "available_inodes": 3929971,
+    "available_bytes": 33595920384,
+    "available_inodes": 8218307,
     "controller_valid": false,
     "device_id": "179:2",
     "filesystem": "ext4",
-    "free_bytes": 11256627200,
+    "free_bytes": 33595920384,
     "generation": "boot-a:22:179:2",
     "mount_id": 22,
     "options": [
@@ -367,16 +368,16 @@
     "super_options": [
      "ro"
     ],
-    "total_bytes": 16352100352,
+    "total_bytes": 33667072000,
     "uuid": null
    },
    {
-    "available_bytes": 11256627200,
-    "available_inodes": 3929971,
+    "available_bytes": 33595920384,
+    "available_inodes": 8218307,
     "controller_valid": false,
     "device_id": "179:9",
     "filesystem": "ext4",
-    "free_bytes": 11256627200,
+    "free_bytes": 33595920384,
     "generation": "boot-a:30:179:9",
     "mount_id": 30,
     "options": [
@@ -393,7 +394,7 @@
     "super_options": [
      "rw"
     ],
-    "total_bytes": 16352100352,
+    "total_bytes": 33667072000,
     "uuid": null
    },
    {
@@ -497,7 +498,7 @@
    "build_epoch": 1788000000,
    "clock_sane": true,
    "entropy_ready": null,
-   "epoch": 1793402737.1772532,
+   "epoch": 1796203865.158653,
    "ntp_authenticated": false,
    "reason": "clock_not_established",
    "rtc_retention_qualified": false,

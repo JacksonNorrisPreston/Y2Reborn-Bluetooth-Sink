@@ -102,7 +102,7 @@
    "data"
   ],
   "kernel": "6.18.0-fixture",
-  "monotonic_ns": 137393259796180,
+  "monotonic_ns": 103313243293890,
   "parameters": {
    "mode": "quick"
   },
@@ -110,7 +110,7 @@
   "result": "FAILED",
   "rootfs_release": "v1.0",
   "units": {},
-  "wall_timestamp": "2026-10-30T23:25:37.160815+00:00",
+  "wall_timestamp": "2026-12-02T09:31:05.130292+00:00",
   "workload": "health",
   "y2linux_commit": "linux-commit"
  },

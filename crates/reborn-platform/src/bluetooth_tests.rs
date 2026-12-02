@@ -103,6 +103,7 @@ fn daemon_state() -> radiod::Bluetooth {
             trusted: true,
             connected: true,
             audio: true,
+            sender: false,
             link: Link::Settling,
             auto_connect: true,
             volume: Some(64),

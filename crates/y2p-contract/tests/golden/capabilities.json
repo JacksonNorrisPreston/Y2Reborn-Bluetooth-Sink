@@ -130,6 +130,18 @@
    "qualified": false,
    "reason": "runtime enablement uses compiled inventory and explicit Experimental gate; physical qualification pending"
   },
+  "bluetooth_receiver": {
+   "enabled": false,
+   "enabled_source": "/data/bluetooth/mode",
+   "experimental": false,
+   "implemented": true,
+   "qualified": false,
+   "reason": "The mode switch, the sink profile, AVRCP metadata and controls, and the audible Reborn bridge are in; the physical soak (the plan's phase 4) is what qualifies it",
+   "sink_codecs": [
+    "SBC",
+    "AAC"
+   ]
+  },
   "bluetooth_sbc": {
    "enabled": true,
    "enablement_scope": "daemon policy; active PCM reported separately",

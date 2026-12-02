@@ -2,11 +2,11 @@
  "record": {
   "boot_id": "boot-a",
   "build_id": "fixture-build",
-  "collection_duration_ns": 18907653,
+  "collection_duration_ns": 30719438,
   "evidence_level": "IMPLEMENTED",
   "failure": null,
   "kernel": "6.18.0-fixture",
-  "monotonic_ns": 137393298978103,
+  "monotonic_ns": 103313309859073,
   "parameters": {},
   "reborn_commit": "reborn",
   "result": "observed",
@@ -14,7 +14,7 @@
   "units": {
    "collection_duration": "ns"
   },
-  "wall_timestamp": "2026-10-30T23:25:37.199996+00:00",
+  "wall_timestamp": "2026-12-02T09:31:05.196855+00:00",
   "workload": "observation",
   "y2linux_commit": "linux-commit"
  },

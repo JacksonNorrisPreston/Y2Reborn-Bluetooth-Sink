@@ -24,6 +24,28 @@ pub enum Radio {
     Bluetooth,
 }
 
+/// The role the one Bluetooth radio plays: the player sends audio (headphones, the everyday
+/// role) or receives it (a phone plays to the player, Receiver Mode). Never both: the radio has
+/// one A2DP profile at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Source,
+    Receiver,
+}
+
+/// A transport command for the connected phone (AVRCP).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaAction {
+    Play,
+    Pause,
+    Toggle,
+    Next,
+    Previous,
+}
+
 /// What a client asks for. Addresses are Bluetooth device addresses (`AA:BB:CC:DD:EE:FF`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -49,6 +71,14 @@ pub enum Request {
     /// The owner's codec choice for every headset: "Auto", "SBC", "SBC-XQ", "AAC", "aptX", "aptX-HD",
     /// "LDAC". Applied when a headset connects, or at the next stop of its stream.
     CodecPreference { preference: String },
+    /// The role the radio plays; `persist` keeps it across restarts. Switching to Receiver takes
+    /// the sink profile (any headset link ends), switching back restores the source profile and
+    /// the preferred headset.
+    Mode { mode: Mode, persist: bool },
+    /// Receiver Mode: show the player to phones (discoverable and pairable) or hide it again.
+    ReceiverPairing { on: bool },
+    /// A transport command for the connected phone.
+    MediaControl { action: MediaAction },
     /// The name cars, phones and headphones list this player by (BlueZ keeps it across restarts).
     /// Empty: back to the standard name. At most [`NAME_MAX_BYTES`], no control characters.
     DeviceName { name: String },
@@ -183,6 +213,9 @@ pub struct Device {
     pub connected: bool,
     /// It offers A2DP audio (a sink).
     pub audio: bool,
+    /// It sends A2DP audio (a phone: the Receiver Mode peer).
+    #[serde(default)]
+    pub sender: bool,
     pub link: Link,
     /// Connects on its own when it comes back (Y2Reborn #78).
     pub auto_connect: bool,
@@ -266,6 +299,85 @@ pub enum Scan {
     },
 }
 
+/// Receiver Mode: the A2DP sink as the daemon holds it, published under
+/// [`Bluetooth::receiver`]. The capture PCM's `generation` changes with every new stream
+/// (a reconnect, a codec change, a BlueALSA restart): an open bridge of another generation is
+/// stale.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Receiver {
+    /// The adapter is visible to phones (discoverable).
+    pub discoverable: bool,
+    /// The adapter accepts pairings (pairable).
+    pub pairable: bool,
+    /// The connected phone's address, when one is connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected: Option<String>,
+    /// The codec the phone negotiated ("SBC", "AAC"), once the stream exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    /// The BlueALSA capture PCM object, once it exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcm: Option<String>,
+    /// The phone's stream is running now.
+    pub streaming: bool,
+    /// The capture PCM's generation.
+    pub generation: u64,
+    /// The phone's media player (AVRCP), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Media>,
+}
+
+/// The phone's media player, as AVRCP shows it (`org.bluez.MediaPlayer1`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Media {
+    /// The app that plays ("Spotify"), when the phone says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// "playing", "paused", "stopped", "forward-seek", "reverse-seek".
+    pub status: String,
+    /// Where the track is, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    /// The track's length in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number_of_tracks: Option<u32>,
+    /// The phone's cover-art OBEX server's L2CAP port, when BlueZ exposes it (the daemon's
+    /// own `bluetoothd -E` argv; the receiver's BIP client connects there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obex_port: Option<u16>,
+    /// The current track's cover-art handle, when the phone sends one: the AVRCP tests have
+    /// the target include it only while a cover-art OBEX client is connected, and it names
+    /// the image (constant across an album), not the track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub img_handle: Option<String>,
+    /// The artwork the daemon pulled for the current handle, when it has one: the file the
+    /// player decodes. No network fetch is ever involved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<Artwork>,
+}
+
+/// One cover-art image the daemon pulled from the phone over the Bluetooth link (BIP
+/// `GetLinkedThumbnail`: the AVRCP cover-art feature mandates a 200×200 JPEG) and cached.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Artwork {
+    /// The handle the image was pulled for.
+    pub handle: String,
+    /// The cached JPEG file's path, under the daemon's per-session cache directory.
+    pub path: String,
+    /// The image's size in bytes.
+    pub bytes: u32,
+}
+
 /// The last thing that went wrong, for the owner and for error reports.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Failure {
@@ -291,6 +403,12 @@ pub struct Bluetooth {
     pub discovering: bool,
     /// BlueALSA is running.
     pub bluealsa: bool,
+    /// The role the radio plays. A state without it (an older daemon) is source.
+    #[serde(default)]
+    pub mode: Mode,
+    /// Receiver Mode's state; absent in Source Mode, so one shape serves both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver: Option<Receiver>,
     pub devices: Vec<Device>,
     pub pcms: Vec<Pcm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

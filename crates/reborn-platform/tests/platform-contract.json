@@ -166,6 +166,18 @@
      "qualified": false,
      "reason": "runtime enablement uses compiled inventory and explicit Experimental gate; physical qualification pending"
     },
+    "bluetooth_receiver": {
+     "enabled": false,
+     "enabled_source": "/data/bluetooth/mode",
+     "experimental": false,
+     "implemented": true,
+     "qualified": false,
+     "reason": "Receiver Mode plumbing: the mode switch, the sink profile and the state are in the daemon; the Reborn capture bridge and physical qualification are later phases of the plan",
+     "sink_codecs": [
+      "SBC",
+      "AAC"
+     ]
+    },
     "bluetooth_sbc": {
      "enabled": true,
      "enablement_scope": "daemon policy; active PCM reported separately",
@@ -871,6 +883,18 @@
      "implemented": true,
      "qualified": false,
      "reason": "runtime enablement uses compiled inventory and explicit Experimental gate; physical qualification pending"
+    },
+    "bluetooth_receiver": {
+     "enabled": false,
+     "enabled_source": "/data/bluetooth/mode",
+     "experimental": false,
+     "implemented": true,
+     "qualified": false,
+     "reason": "Receiver Mode plumbing: the mode switch, the sink profile and the state are in the daemon; the Reborn capture bridge and physical qualification are later phases of the plan",
+     "sink_codecs": [
+      "SBC",
+      "AAC"
+     ]
     },
     "bluetooth_sbc": {
      "enabled": true,
@@ -1770,6 +1794,18 @@
      "qualified": false,
      "reason": "runtime enablement uses compiled inventory and explicit Experimental gate; physical qualification pending"
     },
+    "bluetooth_receiver": {
+     "enabled": false,
+     "enabled_source": "/data/bluetooth/mode",
+     "experimental": false,
+     "implemented": true,
+     "qualified": false,
+     "reason": "Receiver Mode plumbing: the mode switch, the sink profile and the state are in the daemon; the Reborn capture bridge and physical qualification are later phases of the plan",
+     "sink_codecs": [
+      "SBC",
+      "AAC"
+     ]
+    },
     "bluetooth_sbc": {
      "enabled": true,
      "enablement_scope": "daemon policy; active PCM reported separately",
@@ -2566,6 +2602,7 @@
     "adapter": null,
     "codec_inventory": null,
     "codec_settings": null,
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -7530,6 +7567,7 @@
      "sbc_quality": null,
      "sbc_xq_peer_mode": null
     },
+    "mode": "source",
     "mutually_usable": {
      "SBC": true
     },
@@ -7724,6 +7762,7 @@
      "sbc_quality": "xq+",
      "sbc_xq_peer_mode": true
     },
+    "mode": "source",
     "mutually_usable": {
      "SBC": true
     },
@@ -7918,6 +7957,7 @@
      "sbc_quality": "xq+",
      "sbc_xq_peer_mode": true
     },
+    "mode": "source",
     "mutually_usable": {
      "SBC": true
     },
@@ -8078,6 +8118,7 @@
      "sbc_quality": "xq+",
      "sbc_xq_peer_mode": true
     },
+    "mode": "source",
     "mutually_usable": {
      "SBC": true
     },
@@ -8238,6 +8279,7 @@
      "sbc_quality": "xq+",
      "sbc_xq_peer_mode": true
     },
+    "mode": "source",
     "mutually_usable": {
      "SBC": true
     },
@@ -8381,6 +8423,7 @@
      "sbc_quality": "xq+",
      "sbc_xq_peer_mode": true
     },
+    "mode": "source",
     "mutually_usable": {
      "SBC": true
     },
@@ -8575,6 +8618,7 @@
      "sbc_quality": null,
      "sbc_xq_peer_mode": null
     },
+    "mode": "source",
     "mutually_usable": {
      "SBC": true
     },
@@ -8736,6 +8780,7 @@
       "trusted": null
      }
     ],
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -8912,6 +8957,7 @@
      "sbc_quality": null,
      "sbc_xq_peer_mode": null
     },
+    "mode": "source",
     "mutually_usable": {
      "SBC": true
     },
@@ -8993,6 +9039,7 @@
     "adapter": null,
     "codec_inventory": null,
     "codec_settings": null,
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -9105,6 +9152,7 @@
       ]
      }
     },
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -9273,6 +9321,7 @@
      "sbc_quality": "xq+",
      "sbc_xq_peer_mode": true
     },
+    "mode": "source",
     "mutually_usable": {
      "SBC": true
     },
@@ -9433,6 +9482,7 @@
       "trusted": null
      }
     ],
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -9622,6 +9672,7 @@
      "sbc_quality": "xq+",
      "sbc_xq_peer_mode": true
     },
+    "mode": "source",
     "mutually_usable": {
      "SBC": true
     },
@@ -9696,6 +9747,439 @@
   ],
   "exit": 0,
   "files": {},
+  "name": "observation/status-bluetooth-receiver-no-capture",
+  "stdout": {
+   "bluetooth": {
+    "actual_bitrate_bps": null,
+    "adapter": {
+     "bluez_owner": ":1.2",
+     "discoverable": true,
+     "discovering": false,
+     "pairable": true,
+     "path": "/org/bluez/hci0",
+     "powered": true
+    },
+    "codec_inventory": {
+     "codecs": {
+      "AAC": {
+       "compiled_locally": true,
+       "distribution_approved": true,
+       "platform_qualified": true
+      },
+      "LDAC": {
+       "compiled_locally": true,
+       "owner_private_experiment": true
+      },
+      "SBC": {
+       "compiled_locally": true,
+       "platform_qualified": true
+      },
+      "aptX": {
+       "compiled_locally": false
+      }
+     },
+     "schema": 1
+    },
+    "codec_settings": {
+     "apply_action": "restart_player",
+     "effective": null,
+     "effective_scope": "daemon_start_arguments",
+     "pending_restart": true,
+     "requested": {
+      "aac_abr": false,
+      "aac_quality": "standard",
+      "experimental": false,
+      "ldac_abr": true,
+      "ldac_quality": "mobile",
+      "sbc_abr": false,
+      "sbc_quality": "high",
+      "schema": 1
+     },
+     "schema": "org.y2linux.codec-settings/v1",
+     "supported": {
+      "aac_abr": true,
+      "aac_quality": [
+       "standard",
+       "high"
+      ],
+      "ldac_abr": true,
+      "ldac_quality": [
+       "mobile",
+       "standard",
+       "high"
+      ],
+      "sbc_abr": true,
+      "sbc_quality": [
+       "high"
+      ]
+     }
+    },
+    "devices": [
+     {
+      "address": "ZZ:ZZ:00:00:00:01",
+      "bonded": true,
+      "connected": true,
+      "paired": true,
+      "path": "/org/bluez/hci0/dev_ZZ",
+      "services_resolved": true,
+      "trusted": true
+     }
+    ],
+    "mode": "receiver",
+    "mutually_usable": null,
+    "negotiated_codec": null,
+    "packet_loss": null,
+    "pcm": null,
+    "preferred_codec": null,
+    "reason": "controller_bluez_bluealsa_observed",
+    "reconnect": {
+     "reason": "reconnect_record_stale_or_absent",
+     "state": "Unavailable"
+    },
+    "reconnect_owner": "y2-radiod",
+    "remote_advertised": null,
+    "remote_advertised_reason": "API_exposes_mutual_subset_only",
+    "requested_codec": null,
+    "runtime_enabled": [
+     "SBC",
+     "AAC"
+    ],
+    "selected_peer": null,
+    "state": "Ready",
+    "transport": null,
+    "transport_reason": "no_unique_capture_pcm"
+   },
+   "record": {
+    "boot_id": "boot-a",
+    "build_id": "fixture-build",
+    "collection_duration_ns": "<volatile>",
+    "evidence_level": "IMPLEMENTED",
+    "failure": null,
+    "kernel": "6.18.0-fixture",
+    "monotonic_ns": "<volatile>",
+    "parameters": {},
+    "reborn_commit": "reborn",
+    "result": "observed",
+    "rootfs_release": "v1.0",
+    "units": {
+     "collection_duration": "ns"
+    },
+    "wall_timestamp": "<volatile>",
+    "workload": "observation",
+    "y2linux_commit": "linux-commit"
+   },
+   "schema": "org.y2linux.status/v1"
+  }
+ },
+ {
+  "argv": [
+   "status",
+   "bluetooth"
+  ],
+  "exit": 0,
+  "files": {},
+  "name": "observation/status-bluetooth-receiver-paused",
+  "stdout": {
+   "bluetooth": {
+    "actual_bitrate_bps": null,
+    "adapter": {
+     "bluez_owner": ":1.2",
+     "discoverable": true,
+     "discovering": false,
+     "pairable": true,
+     "path": "/org/bluez/hci0",
+     "powered": true
+    },
+    "codec_inventory": {
+     "codecs": {
+      "AAC": {
+       "compiled_locally": true,
+       "distribution_approved": true,
+       "platform_qualified": true
+      },
+      "LDAC": {
+       "compiled_locally": true,
+       "owner_private_experiment": true
+      },
+      "SBC": {
+       "compiled_locally": true,
+       "platform_qualified": true
+      },
+      "aptX": {
+       "compiled_locally": false
+      }
+     },
+     "schema": 1
+    },
+    "codec_settings": {
+     "apply_action": "restart_player",
+     "effective": null,
+     "effective_scope": "daemon_start_arguments",
+     "pending_restart": true,
+     "requested": {
+      "aac_abr": false,
+      "aac_quality": "standard",
+      "experimental": false,
+      "ldac_abr": true,
+      "ldac_quality": "mobile",
+      "sbc_abr": false,
+      "sbc_quality": "high",
+      "schema": 1
+     },
+     "schema": "org.y2linux.codec-settings/v1",
+     "supported": {
+      "aac_abr": true,
+      "aac_quality": [
+       "standard",
+       "high"
+      ],
+      "ldac_abr": true,
+      "ldac_quality": [
+       "mobile",
+       "standard",
+       "high"
+      ],
+      "sbc_abr": true,
+      "sbc_quality": [
+       "high"
+      ]
+     }
+    },
+    "devices": [
+     {
+      "address": "ZZ:ZZ:00:00:00:01",
+      "bonded": true,
+      "connected": true,
+      "paired": true,
+      "path": "/org/bluez/hci0/dev_ZZ",
+      "services_resolved": true,
+      "trusted": true
+     }
+    ],
+    "mode": "receiver",
+    "mutually_usable": null,
+    "negotiated_codec": "SBC",
+    "packet_loss": null,
+    "pcm": {
+     "channels": 2,
+     "format": "S16_LE",
+     "format_code": 33296,
+     "physical_bits": 16,
+     "rate_hz": 44100,
+     "valid_bits": 16
+    },
+    "preferred_codec": null,
+    "reason": "controller_bluez_bluealsa_observed",
+    "reconnect": {
+     "reason": "reconnect_record_stale_or_absent",
+     "state": "Unavailable"
+    },
+    "reconnect_owner": "y2-radiod",
+    "remote_advertised": null,
+    "remote_advertised_reason": "API_exposes_mutual_subset_only",
+    "requested_codec": null,
+    "runtime_enabled": [
+     "SBC",
+     "AAC"
+    ],
+    "selected_peer": {
+     "address": "ZZ:ZZ:00:00:00:01",
+     "bonded": true,
+     "connected": true,
+     "paired": true,
+     "path": "/org/bluez/hci0/dev_ZZ",
+     "services_resolved": true,
+     "trusted": true
+    },
+    "state": "Ready",
+    "transport": {
+     "bluealsa_owner": ":1.3",
+     "connection_sequence": 9,
+     "lifetime_note": "capture side; the phone owns the encoder",
+     "object": "/org/bluealsa/hci0/dev_ZZ/a2dpsnk/source",
+     "running": false
+    }
+   },
+   "record": {
+    "boot_id": "boot-a",
+    "build_id": "fixture-build",
+    "collection_duration_ns": "<volatile>",
+    "evidence_level": "IMPLEMENTED",
+    "failure": null,
+    "kernel": "6.18.0-fixture",
+    "monotonic_ns": "<volatile>",
+    "parameters": {},
+    "reborn_commit": "reborn",
+    "result": "observed",
+    "rootfs_release": "v1.0",
+    "units": {
+     "collection_duration": "ns"
+    },
+    "wall_timestamp": "<volatile>",
+    "workload": "observation",
+    "y2linux_commit": "linux-commit"
+   },
+   "schema": "org.y2linux.status/v1"
+  }
+ },
+ {
+  "argv": [
+   "status",
+   "bluetooth"
+  ],
+  "exit": 0,
+  "files": {},
+  "name": "observation/status-bluetooth-receiver",
+  "stdout": {
+   "bluetooth": {
+    "actual_bitrate_bps": null,
+    "adapter": {
+     "bluez_owner": ":1.2",
+     "discoverable": true,
+     "discovering": false,
+     "pairable": true,
+     "path": "/org/bluez/hci0",
+     "powered": true
+    },
+    "codec_inventory": {
+     "codecs": {
+      "AAC": {
+       "compiled_locally": true,
+       "distribution_approved": true,
+       "platform_qualified": true
+      },
+      "LDAC": {
+       "compiled_locally": true,
+       "owner_private_experiment": true
+      },
+      "SBC": {
+       "compiled_locally": true,
+       "platform_qualified": true
+      },
+      "aptX": {
+       "compiled_locally": false
+      }
+     },
+     "schema": 1
+    },
+    "codec_settings": {
+     "apply_action": "restart_player",
+     "effective": null,
+     "effective_scope": "daemon_start_arguments",
+     "pending_restart": true,
+     "requested": {
+      "aac_abr": false,
+      "aac_quality": "standard",
+      "experimental": false,
+      "ldac_abr": true,
+      "ldac_quality": "mobile",
+      "sbc_abr": false,
+      "sbc_quality": "high",
+      "schema": 1
+     },
+     "schema": "org.y2linux.codec-settings/v1",
+     "supported": {
+      "aac_abr": true,
+      "aac_quality": [
+       "standard",
+       "high"
+      ],
+      "ldac_abr": true,
+      "ldac_quality": [
+       "mobile",
+       "standard",
+       "high"
+      ],
+      "sbc_abr": true,
+      "sbc_quality": [
+       "high"
+      ]
+     }
+    },
+    "devices": [
+     {
+      "address": "ZZ:ZZ:00:00:00:01",
+      "bonded": true,
+      "connected": true,
+      "paired": true,
+      "path": "/org/bluez/hci0/dev_ZZ",
+      "services_resolved": true,
+      "trusted": true
+     }
+    ],
+    "mode": "receiver",
+    "mutually_usable": null,
+    "negotiated_codec": "SBC",
+    "packet_loss": null,
+    "pcm": {
+     "channels": 2,
+     "format": "S16_LE",
+     "format_code": 33296,
+     "physical_bits": 16,
+     "rate_hz": 44100,
+     "valid_bits": 16
+    },
+    "preferred_codec": null,
+    "reason": "controller_bluez_bluealsa_observed",
+    "reconnect": {
+     "reason": "reconnect_record_stale_or_absent",
+     "state": "Unavailable"
+    },
+    "reconnect_owner": "y2-radiod",
+    "remote_advertised": null,
+    "remote_advertised_reason": "API_exposes_mutual_subset_only",
+    "requested_codec": null,
+    "runtime_enabled": [
+     "SBC",
+     "AAC"
+    ],
+    "selected_peer": {
+     "address": "ZZ:ZZ:00:00:00:01",
+     "bonded": true,
+     "connected": true,
+     "paired": true,
+     "path": "/org/bluez/hci0/dev_ZZ",
+     "services_resolved": true,
+     "trusted": true
+    },
+    "state": "Ready",
+    "transport": {
+     "bluealsa_owner": ":1.3",
+     "connection_sequence": 9,
+     "lifetime_note": "capture side; the phone owns the encoder",
+     "object": "/org/bluealsa/hci0/dev_ZZ/a2dpsnk/source",
+     "running": true
+    }
+   },
+   "record": {
+    "boot_id": "boot-a",
+    "build_id": "fixture-build",
+    "collection_duration_ns": "<volatile>",
+    "evidence_level": "IMPLEMENTED",
+    "failure": null,
+    "kernel": "6.18.0-fixture",
+    "monotonic_ns": "<volatile>",
+    "parameters": {},
+    "reborn_commit": "reborn",
+    "result": "observed",
+    "rootfs_release": "v1.0",
+    "units": {
+     "collection_duration": "ns"
+    },
+    "wall_timestamp": "<volatile>",
+    "workload": "observation",
+    "y2linux_commit": "linux-commit"
+   },
+   "schema": "org.y2linux.status/v1"
+  }
+ },
+ {
+  "argv": [
+   "status",
+   "bluetooth"
+  ],
+  "exit": 0,
+  "files": {},
   "name": "observation/status-bluetooth-schema",
   "stdout": {
    "bluetooth": {
@@ -9703,6 +10187,7 @@
     "adapter": null,
     "codec_inventory": null,
     "codec_settings": null,
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -9815,6 +10300,7 @@
       ]
      }
     },
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -9923,6 +10409,7 @@
       ]
      }
     },
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -10058,6 +10545,7 @@
       "trusted": null
      }
     ],
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -10170,6 +10658,7 @@
       ]
      }
     },
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -11028,6 +11517,7 @@
      "sbc_quality": "xq+",
      "sbc_xq_peer_mode": true
     },
+    "mode": "source",
     "mutually_usable": {
      "SBC": true
     },
@@ -12472,6 +12962,7 @@
     "adapter": null,
     "codec_inventory": null,
     "codec_settings": null,
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -13069,6 +13560,7 @@
     "adapter": null,
     "codec_inventory": null,
     "codec_settings": null,
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -13949,6 +14441,7 @@
     "adapter": null,
     "codec_inventory": null,
     "codec_settings": null,
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -14550,6 +15043,7 @@
     "adapter": null,
     "codec_inventory": null,
     "codec_settings": null,
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -15179,6 +15673,7 @@
     "adapter": null,
     "codec_inventory": null,
     "codec_settings": null,
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -15785,6 +16280,7 @@
     "adapter": null,
     "codec_inventory": null,
     "codec_settings": null,
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -16965,6 +17461,7 @@
     "adapter": null,
     "codec_inventory": null,
     "codec_settings": null,
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -17563,6 +18060,7 @@
     "adapter": null,
     "codec_inventory": null,
     "codec_settings": null,
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -18236,6 +18734,7 @@
     "adapter": null,
     "codec_inventory": null,
     "codec_settings": null,
+    "mode": "source",
     "mutually_usable": null,
     "negotiated_codec": null,
     "packet_loss": null,
@@ -19001,6 +19500,7 @@
      "sbc_quality": "xq+",
      "sbc_xq_peer_mode": true
     },
+    "mode": "source",
     "mutually_usable": {
      "SBC": true
     },
