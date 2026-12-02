@@ -125,6 +125,19 @@ type MediaSeek = unsafe extern "C" fn(*mut c_void, i64) -> c_int;
 type MediaArtwork = unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int;
 type MediaChapters = unsafe extern "C" fn(*mut c_void, *mut RawChapter, c_int) -> c_int;
 type MediaArtworkFile = unsafe extern "C" fn(*const c_char, *mut u8, c_int) -> c_int;
+type PcmNew = unsafe extern "C" fn(
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    *const RawDspConfig,
+    *mut *mut c_void,
+) -> c_int;
+type PcmFree = unsafe extern "C" fn(*mut c_void);
+type PcmPush = unsafe extern "C" fn(*mut c_void, *const u8, c_int) -> c_int;
+type PcmPull = unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int;
+type PcmFlush = unsafe extern "C" fn(*mut c_void) -> c_int;
+type PcmCompensate = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
 type MediaImageFile =
     unsafe extern "C" fn(*const c_char, *mut u8, c_int, c_int, *mut c_int, *mut c_int) -> c_int;
 type MediaConvert =
@@ -164,6 +177,12 @@ struct MediaApi {
     image_file: MediaImageFile,
     convert: MediaConvert,
     crossfade: MediaCrossfade,
+    pcm_new: PcmNew,
+    pcm_free: PcmFree,
+    pcm_push: PcmPush,
+    pcm_pull: PcmPull,
+    pcm_flush: PcmFlush,
+    pcm_compensate: PcmCompensate,
 }
 
 // The loaded library is process lifetime state. FFmpeg contexts remain
@@ -225,6 +244,12 @@ impl MediaApi {
                     image_file: symbol(handle, b"rb_media_image_file\0")?,
                     convert: symbol(handle, b"rb_media_convert\0")?,
                     crossfade: symbol(handle, b"rb_media_crossfade\0")?,
+                    pcm_new: symbol(handle, b"rb_pcm_new\0")?,
+                    pcm_free: symbol(handle, b"rb_pcm_free\0")?,
+                    pcm_push: symbol(handle, b"rb_pcm_push\0")?,
+                    pcm_pull: symbol(handle, b"rb_pcm_pull\0")?,
+                    pcm_flush: symbol(handle, b"rb_pcm_flush\0")?,
+                    pcm_compensate: symbol(handle, b"rb_pcm_compensate\0")?,
                 })
             };
             match loaded {
@@ -1084,14 +1109,286 @@ impl Drop for Decoder {
     }
 }
 
+/// The receiver's PCM processor: the phone's stream through the same gain, EQ
+/// and limiter stages the decoder runs, from the BlueALSA capture format to
+/// the wired sink's rate and format. A PCM input has no ReplayGain, tempo or
+/// crossfade; the wheel governs the DAC's Master, so a receiver passes
+/// `DspConfig` with volume 100 and only a profile's EQ and preamp.
+pub struct PcmProcessor {
+    raw: NonNull<c_void>,
+    api: &'static MediaApi,
+    in_rate: u32,
+    in_format: PcmFormat,
+    out_rate: u32,
+    out_format: PcmFormat,
+}
+
+impl PcmProcessor {
+    /// Build the processor for one stream: input and output shapes are the
+    /// observed capture PCM and the planned wired sink; the DSP is applied
+    /// for the whole stream (a profile change rebuilds).
+    pub fn new(
+        in_rate: u32,
+        in_format: PcmFormat,
+        out_rate: u32,
+        out_format: PcmFormat,
+        dsp: &DspConfig,
+    ) -> Result<Self, String> {
+        if !(8000..=384_000).contains(&in_rate) || !(8000..=384_000).contains(&out_rate) {
+            return Err("unsupported PCM rate".into());
+        }
+        let api = api()?;
+        let raw_dsp = dsp.raw();
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: output storage and the DSP record live through this synchronous call;
+        // C keeps only the graph it builds.
+        let r = unsafe {
+            (api.pcm_new)(
+                in_rate as c_int,
+                format_code(in_format),
+                out_rate as c_int,
+                format_code(out_format),
+                &raw_dsp,
+                &mut ptr,
+            )
+        };
+        if r < 0 {
+            return Err(error(api, r));
+        }
+        Ok(Self {
+            raw: NonNull::new(ptr).ok_or_else(|| "missing processor".to_string())?,
+            api,
+            in_rate,
+            in_format,
+            out_rate,
+            out_format,
+        })
+    }
+
+    pub fn in_rate(&self) -> u32 {
+        self.in_rate
+    }
+
+    pub fn in_format(&self) -> PcmFormat {
+        self.in_format
+    }
+
+    pub fn out_rate(&self) -> u32 {
+        self.out_rate
+    }
+
+    pub fn out_format(&self) -> PcmFormat {
+        self.out_format
+    }
+
+    /// Feed interleaved stereo frames of the input format. `data.len()` must
+    /// be whole frames.
+    pub fn push(&mut self, data: &[u8]) -> Result<(), String> {
+        let frame = self.in_format.bytes_per_frame();
+        let frames = data.len() / frame;
+        if frames == 0 {
+            return Ok(());
+        }
+        // SAFETY: uniquely borrowed context; the buffer lives through the synchronous call
+        // and C copies from it.
+        let r = unsafe { (self.api.pcm_push)(self.raw.as_ptr(), data.as_ptr(), frames as c_int) };
+        if r < 0 {
+            return Err(error(self.api, r));
+        }
+        Ok(())
+    }
+
+    /// Take up to `out.len()` frames worth of the output format; the frames
+    /// written. Fewer than asked means the graph ran dry (the phone paused or
+    /// has not started): the caller fills silence.
+    pub fn pull(&mut self, out: &mut [u8]) -> Result<usize, String> {
+        let frame = self.out_format.bytes_per_frame();
+        let frames = out.len() / frame;
+        if frames == 0 {
+            return Ok(0);
+        }
+        // SAFETY: uniquely borrowed context; the buffer lives through the synchronous call
+        // and C writes whole frames into it.
+        let n =
+            unsafe { (self.api.pcm_pull)(self.raw.as_ptr(), out.as_mut_ptr(), frames as c_int) };
+        if n < 0 {
+            return Err(error(self.api, n));
+        }
+        Ok(n as usize)
+    }
+
+    /// End of stream: drain the graph's lookahead (the limiter's), so the
+    /// pulls that follow return everything. The next stream needs a new
+    /// processor.
+    pub fn flush(&mut self) -> Result<(), String> {
+        // SAFETY: uniquely borrowed context.
+        let r = unsafe { (self.api.pcm_flush)(self.raw.as_ptr()) };
+        if r < 0 {
+            return Err(error(self.api, r));
+        }
+        Ok(())
+    }
+
+    /// Adjust the resampling ratio by `delta` output samples spread over
+    /// `distance` samples: the engine's clock-drift control (the phone's
+    /// clock against the DAC's).
+    pub fn compensate(&mut self, delta: i32, distance: u32) -> Result<(), String> {
+        // SAFETY: uniquely borrowed context; both values range-checked in C.
+        let r = unsafe {
+            (self.api.pcm_compensate)(self.raw.as_ptr(), delta, distance.max(1) as c_int)
+        };
+        if r < 0 {
+            return Err(error(self.api, r));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PcmProcessor {
+    fn drop(&mut self) {
+        // SAFETY: unique context is closed exactly once.
+        unsafe { (self.api.pcm_free)(self.raw.as_ptr()) }
+    }
+}
+
+fn format_code(format: PcmFormat) -> c_int {
+    match format {
+        PcmFormat::S16LE => 1,
+        PcmFormat::S24LE => 3,
+        PcmFormat::S32LE => 2,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reborn_core::{EqBand, EqKind};
     fn fixture(n: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../assets/fixtures")
             .join(n)
     }
+
+    /// The receiver's PCM processor runs the decoder's EQ and preamp: decoding
+    /// with a profile, then pushing the flat decode through the processor with
+    /// the same profile, gives the same signal (shared `append_dsp_stages`,
+    /// media.c). Odd-sized chunks prove the filters do not care where frames
+    /// are split; the flat input is S32LE, as the bridge converts the phone's
+    /// capture. This is the plan's guarantee that an equalizer profile means
+    /// the same thing to local playback and to a phone's stream.
+    #[test]
+    fn the_processor_applies_the_decoders_eq() {
+        let profile = DspConfig {
+            eq_enabled: true,
+            eq_bands: vec![
+                EqBand {
+                    frequency_hz: 80.0,
+                    gain_db: 4.5,
+                    q: 0.9,
+                    kind: EqKind::LowShelf,
+                },
+                EqBand {
+                    frequency_hz: 2000.0,
+                    gain_db: -3.0,
+                    q: 1.2,
+                    kind: EqKind::Peak,
+                },
+                EqBand {
+                    frequency_hz: 9000.0,
+                    gain_db: 2.0,
+                    q: 0.8,
+                    kind: EqKind::HighShelf,
+                },
+            ],
+            preamp_db: -2.5,
+            ..DspConfig::with_volume(100)
+        };
+        let spec = OutputSpec {
+            rate: 44_100,
+            format: PcmFormat::S32LE,
+        };
+        let decode = |dsp: DspConfig| -> Vec<u8> {
+            let mut decoder = Decoder::open_with(
+                &fixture("flac-16-44100.flac"),
+                spec,
+                dsp,
+                Cancel::new().unwrap(),
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            while let Some(block) = decoder.read().unwrap() {
+                out.extend_from_slice(&block.data);
+            }
+            out
+        };
+        let flat = decode(DspConfig::with_volume(100));
+        let equalized = decode(profile.clone());
+        assert!(!flat.is_empty() && flat.len() == equalized.len());
+
+        let mut processor =
+            PcmProcessor::new(44_100, PcmFormat::S32LE, 44_100, PcmFormat::S32LE, &profile)
+                .unwrap();
+        for chunk in flat.chunks(333 * 8) {
+            processor.push(chunk).unwrap();
+        }
+        processor.flush().unwrap();
+        let mut processed = Vec::new();
+        let mut buffer = vec![0u8; 1024 * 8];
+        loop {
+            let n = processor.pull(&mut buffer).unwrap();
+            if n == 0 {
+                break;
+            }
+            processed.extend_from_slice(&buffer[..n * 8]);
+        }
+        assert_eq!(processed.len(), equalized.len(), "the same output length");
+
+        let words = |bytes: &[u8]| -> Vec<i32> {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_le_bytes(*c))
+                .collect()
+        };
+        let (flat, equalized, processed) = (words(&flat), words(&equalized), words(&processed));
+        // Not byte-identical, and it cannot be: the equalizer's biquads round
+        // differently at frame boundaries (the decoder feeds codec-sized
+        // frames, this test odd-sized chunks), and a one-ULP difference in a
+        // filter's float accumulates through the IIR. What must hold — and
+        // what an owner hears — is the same filtering: every sample within
+        // 1e-6 of full scale (-120 dBFS).
+        let worst = processed
+            .iter()
+            .zip(&equalized)
+            .map(|(x, y)| (i64::from(*x) - i64::from(*y)).abs())
+            .max()
+            .unwrap_or_default();
+        assert!(
+            worst <= (1i64 << 31) / 1_000_000,
+            "the same filtering: worst sample difference {worst} of 2^31"
+        );
+        // The profile did something, and the processor did the same thing.
+        let energy = |x: &[i32]| -> f64 {
+            x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len() as f64
+        };
+        let (flat_energy, equalized_energy) = (energy(&flat), energy(&equalized));
+        assert!(
+            (equalized_energy / flat_energy - 1.0).abs() > 0.01,
+            "the EQ changed the signal: flat {flat_energy} vs equalized {equalized_energy}"
+        );
+        let difference = processed
+            .iter()
+            .zip(&equalized)
+            .map(|(x, y)| f64::from(x - y).powi(2))
+            .sum::<f64>()
+            / equalized.len() as f64;
+        assert!(
+            difference / equalized_energy < 1e-8,
+            "the processor's output is the decoder's: {difference} vs {equalized_energy}"
+        );
+    }
+
     /// Lyrics in a song's tags (here an ID3v2.4 USLT frame) come from the file's header; a file
     /// without any has none, and a limit too small is "too_large".
     #[test]

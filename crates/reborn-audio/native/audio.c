@@ -616,3 +616,107 @@ int rb_sink_delay(RbSink *s) {
   int r = snd_pcm_delay(s->pcm, &n);
   return r < 0 ? r : (int)n;
 }
+
+/* The receiver's capture side (Bluetooth Receiver Mode, phase 2): the phone's
+ * A2DP stream as BlueALSA's capture PCM. Deliberately NOT a second RbSink:
+ * capture takes no activity lease (that lock keeps the player awake while it
+ * *plays*; a receiver may sit connected-but-paused without holding anything),
+ * sets no mixer and no output level (the wired sink the bridge feeds owns the
+ * output path), and reads instead of writes. The lease that matters — "no
+ * source codec change while the player's stream is open" — is a source-mode
+ * concept; a phone's codec is the phone's choice, watched by the generation.
+ *
+ * Opens non-blocking like the sink: the engine waits on the PCM with
+ * snd_pcm_wait, and a read that would block returns -EAGAIN instead. */
+typedef struct {
+  snd_pcm_t *pcm;
+} RbCapture;
+
+void rb_capture_close(RbCapture *c) {
+  if (!c)
+    return;
+  if (c->pcm)
+    snd_pcm_close(c->pcm);
+  free(c);
+}
+/* The BlueALSA PCM is the phone's stream: the format it negotiated is the only
+ * one to open with, and the plugin honours it exactly. */
+int rb_capture_open(const char *name, unsigned rate, unsigned format,
+                    unsigned channels, RbCapture **out) {
+  int r;
+  if (!name || !out)
+    return -EINVAL;
+  *out = NULL;
+  if (format != 1 && format != 2 && format != 3)
+    return -EINVAL;
+  if (channels != 2)
+    return -EINVAL;
+  RbCapture *c = calloc(1, sizeof(*c));
+  if (!c)
+    return -ENOMEM;
+  if ((r = snd_pcm_open(&c->pcm, name, SND_PCM_STREAM_CAPTURE,
+                        SND_PCM_NONBLOCK)) < 0)
+    goto fail;
+  snd_pcm_hw_params_t *p;
+  snd_pcm_hw_params_alloca(&p);
+  unsigned actual = rate;
+  int dir = 0;
+  /* A deeper ring than the wired sink's (8 periods of 1024): the phone may
+   * burst late after a link hiccup, and an overrun here drops audio the phone
+   * will not resend. The engine's own ring buffer paces the output; this one
+   * only has to absorb the capture thread running late. */
+  snd_pcm_uframes_t period = 1024, buffer = 8192;
+  if ((r = snd_pcm_hw_params_any(c->pcm, p)) < 0)
+    goto fail;
+  if ((r = snd_pcm_hw_params_set_access(c->pcm, p,
+                                        SND_PCM_ACCESS_RW_INTERLEAVED)) < 0)
+    goto fail;
+  if ((r = snd_pcm_hw_params_set_format(c->pcm, p, pcm_format(format))) < 0)
+    goto fail;
+  if ((r = snd_pcm_hw_params_set_channels(c->pcm, p, 2)) < 0)
+    goto fail;
+  if ((r = snd_pcm_hw_params_set_rate_near(c->pcm, p, &actual, &dir)) < 0)
+    goto fail;
+  if (actual != rate) {
+    r = -EINVAL;
+    goto fail;
+  }
+  if ((r = snd_pcm_hw_params_set_period_size_near(c->pcm, p, &period, &dir)) < 0)
+    goto fail;
+  if ((r = snd_pcm_hw_params_set_buffer_size_near(c->pcm, p, &buffer)) < 0)
+    goto fail;
+  if ((r = snd_pcm_hw_params(c->pcm, p)) < 0)
+    goto fail;
+  snd_pcm_sw_params_t *sw;
+  snd_pcm_sw_params_alloca(&sw);
+  if ((r = snd_pcm_sw_params_current(c->pcm, sw)) < 0)
+    goto fail;
+  snd_pcm_sw_params_set_start_threshold(c->pcm, sw, 1);
+  if ((r = snd_pcm_sw_params_set_avail_min(c->pcm, sw, period)) < 0)
+    goto fail;
+  if ((r = snd_pcm_sw_params(c->pcm, sw)) < 0)
+    goto fail;
+  if ((r = snd_pcm_prepare(c->pcm)) < 0)
+    goto fail;
+  *out = c;
+  return 0;
+fail:
+  rb_capture_close(c);
+  return r;
+}
+int rb_capture_read(RbCapture *c, uint8_t *out, int frames) {
+  return (int)snd_pcm_readi(c->pcm, out, frames);
+}
+int rb_capture_wait(RbCapture *c, int ms) { return snd_pcm_wait(c->pcm, ms); }
+int rb_capture_recover(RbCapture *c, int code) {
+  return snd_pcm_recover(c->pcm, code, 1);
+}
+/* Frames buffered in the plugin (what a read can take now). */
+int rb_capture_avail(RbCapture *c) {
+  return (int)snd_pcm_avail_update(c->pcm);
+}
+int rb_capture_delay(RbCapture *c) {
+  snd_pcm_sframes_t n = 0;
+  int r = snd_pcm_delay(c->pcm, &n);
+  return r < 0 ? r : (int)n;
+}

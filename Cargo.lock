@@ -257,6 +257,7 @@ dependencies = [
  "libc",
  "pkg-config",
  "reborn-core",
+ "reborn-media",
  "reborn-observability",
  "reborn-platform",
  "serde",

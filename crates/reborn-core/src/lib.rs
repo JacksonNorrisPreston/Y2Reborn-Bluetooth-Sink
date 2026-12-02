@@ -203,6 +203,16 @@ impl BluetoothPcm {
         self.device == device && self.mode == "sink" && self.transport == "A2DP-source"
     }
 
+    /// The phone's stream in Receiver Mode: what the capture bridge records.
+    pub fn is_a2dp_capture_for(&self, device: &str) -> bool {
+        self.device == device && self.mode == "source" && self.transport == "A2DP-sink"
+    }
+
+    /// The BlueZ device path an address belongs to.
+    pub fn expected_device_path(address: &str) -> String {
+        format!("dev_{}", address.replace(':', "_"))
+    }
+
     pub fn negotiated_format(&self) -> Result<PcmFormat, String> {
         match self.format {
             Some(0x8210) => Ok(PcmFormat::S16LE),

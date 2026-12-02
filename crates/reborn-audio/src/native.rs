@@ -64,6 +64,19 @@ unsafe extern "C" {
     fn rb_sink_pause(p: *mut c_void, on: c_int, device_pause: c_int) -> c_int;
     fn rb_sink_delay(p: *mut c_void) -> c_int;
     fn rb_sink_avail(p: *mut c_void) -> c_int;
+    fn rb_capture_close(p: *mut RbCapture);
+    fn rb_capture_open(
+        name: *const c_char,
+        rate: u32,
+        format: u32,
+        channels: u32,
+        out: *mut *mut RbCapture,
+    ) -> c_int;
+    fn rb_capture_read(p: *mut RbCapture, b: *mut u8, frames: c_int) -> c_int;
+    fn rb_capture_wait(p: *mut RbCapture, ms: c_int) -> c_int;
+    fn rb_capture_recover(p: *mut RbCapture, e: c_int) -> c_int;
+    fn rb_capture_avail(p: *mut RbCapture) -> c_int;
+    fn rb_capture_delay(p: *mut RbCapture) -> c_int;
 }
 fn error(e: c_int) -> String {
     // SAFETY: snd_strerror provides a static terminated string for all ALSA errors.
@@ -730,6 +743,186 @@ impl Drop for AlsaSink {
             Some(self.correlation),
             json!({}),
         );
+    }
+}
+
+/// The C-side capture context (audio.c `RbCapture`); opaque here.
+#[repr(C)]
+struct RbCapture {
+    _private: [u8; 0],
+}
+
+/// The receiver's capture side: the phone's A2DP stream read from BlueALSA's
+/// capture PCM (`Transport=A2DP-sink`, `Mode=source`). No activity lease, no
+/// mixer, no output level: the wired sink the bridge feeds owns the output
+/// path, and a receiver may sit connected-but-paused without holding the
+/// player awake. The stream identity is the observed transport epoch; a new
+/// generation is a new capture, never a reuse.
+pub struct AlsaCapture {
+    raw: NonNull<RbCapture>,
+    device: String,
+    rate: u32,
+    format: PcmFormat,
+    transport_generation: u64,
+    log: Observer,
+    correlation: u64,
+}
+
+impl AlsaCapture {
+    /// The capture device of the phone's BlueALSA PCM.
+    pub fn bluealsa_device(address: &str) -> String {
+        format!("bluealsa:DEV={address},PROFILE=a2dp")
+    }
+
+    /// Open the phone's stream exactly as the daemon observed it: its negotiated
+    /// rate and format, stereo, its own device path. Anything else is refused
+    /// with a reason the owner can act on, never guessed.
+    pub fn open(pcm: &BluetoothPcm, address: &str, log: Observer, id: u64) -> Result<Self, String> {
+        if !valid_address(address) {
+            return Err("capture needs a phone address".into());
+        }
+        let expected = BluetoothPcm::expected_device_path(address);
+        if pcm.transport_generation == 0 || pcm.object.is_empty() {
+            return Err("phone PCM has no observed transport epoch".into());
+        }
+        if !pcm.is_a2dp_capture_for(&expected) {
+            return Err("observed PCM is not this phone's capture stream".into());
+        }
+        if pcm.channels != Some(2) {
+            return Err("phone PCM must be stereo for the receiver".into());
+        }
+        let rate = pcm.negotiated_rate()?;
+        let format = pcm.negotiated_format()?;
+        let device = Self::bluealsa_device(address);
+        let name = CString::new(device.as_str()).map_err(|_| "NUL in PCM device")?;
+        let mut raw: *mut RbCapture = std::ptr::null_mut();
+        // SAFETY: synchronous C constructor receives live input and output storage.
+        let r = unsafe { rb_capture_open(name.as_ptr(), rate, native_format(format), 2, &mut raw) };
+        if r < 0 {
+            log.emit(
+                Level::Error,
+                "alsa",
+                "capture_open_failed",
+                &error(r),
+                Some(id),
+                json!({"native_code":r,"device":device,"format":format.as_str(),"rate":rate}),
+            );
+            return Err(error(r));
+        }
+        log.emit(
+            Level::Info,
+            "alsa",
+            "capture_prepared",
+            "Capture PCM open on the phone's stream",
+            Some(id),
+            json!({"device":device,"format":format.as_str(),"rate":rate,
+                   "transport_generation":pcm.transport_generation}),
+        );
+        Ok(Self {
+            raw: NonNull::new(raw).ok_or_else(|| "null capture handle".to_string())?,
+            device,
+            rate,
+            format,
+            transport_generation: pcm.transport_generation,
+            log,
+            correlation: id,
+        })
+    }
+
+    /// The stream this capture reads: `0` after a close.
+    pub fn transport_generation(&self) -> u64 {
+        self.transport_generation
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    pub fn format(&self) -> PcmFormat {
+        self.format
+    }
+
+    /// The device name (diagnostics).
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// Read up to `out.len()` frames (the buffer must hold whole frames of the
+    /// opened format). Ok(0): nothing to read yet (a phone that has not
+    /// started, or a signal); a recoverable overrun is recovered in place.
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize, String> {
+        let frame = self.format.bytes_per_frame();
+        let frames = out.len() / frame;
+        if frames == 0 {
+            return Ok(0);
+        }
+        // SAFETY: the handle owns its PCM; the buffer is whole frames of the opened format.
+        let n = unsafe { rb_capture_read(self.raw.as_ptr(), out.as_mut_ptr(), frames as c_int) };
+        if n == -4 || n == -11 {
+            // EINTR: no data consumed. EAGAIN: nothing to read yet.
+            return Ok(0);
+        }
+        if n == -32 || n == -86 {
+            self.log.add("capture_xruns", 1.);
+            self.log.emit(
+                Level::Warn,
+                "alsa",
+                "capture_xrun",
+                "capture overrun recovered",
+                Some(self.correlation),
+                json!({"native_code": n}),
+            );
+            return self.recover(n).map(|()| 0);
+        }
+        if n < 0 {
+            return Err(error(n));
+        }
+        Ok(n as usize)
+    }
+
+    /// Wait until the PCM has data or `ms` passed: whether it is ready.
+    pub fn wait(&self, ms: u32) -> bool {
+        // SAFETY: the handle owns its PCM.
+        unsafe { rb_capture_wait(self.raw.as_ptr(), ms as c_int) > 0 }
+    }
+
+    /// Frames a read can take now.
+    pub fn avail(&self) -> usize {
+        // SAFETY: the handle owns its PCM.
+        (unsafe { rb_capture_avail(self.raw.as_ptr()) }).max(0) as usize
+    }
+
+    /// Frames buffered in the plugin (the phone's lead over the reader).
+    pub fn delay(&self) -> usize {
+        // SAFETY: the handle owns its PCM.
+        (unsafe { rb_capture_delay(self.raw.as_ptr()) }).max(0) as usize
+    }
+
+    /// Put the PCM back together after an error. A capture that cannot be
+    /// recovered is the phone's stream ending: the caller treats the error as
+    /// "wait for the next Start".
+    pub fn recover(&mut self, code: i32) -> Result<(), String> {
+        // SAFETY: the handle owns its PCM.
+        let r = unsafe { rb_capture_recover(self.raw.as_ptr(), code as c_int) };
+        if r < 0 {
+            self.log.emit(
+                Level::Warn,
+                "alsa",
+                "capture_unrecoverable",
+                &error(r),
+                Some(self.correlation),
+                json!({"native_code": r}),
+            );
+            return Err(error(r));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AlsaCapture {
+    fn drop(&mut self) {
+        // SAFETY: the handle the constructor returned, closed once.
+        unsafe { rb_capture_close(self.raw.as_ptr()) };
     }
 }
 

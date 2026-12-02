@@ -680,6 +680,51 @@ static int pull_filter(RbMedia *m) {
   return r;
 }
 
+/* The gain stage, the EQ bands and the limiter: the stages the decoder's
+ * filter graph and the PCM processor's (the receiver's phone stream) share,
+ * so an equalizer profile means the same thing to both. The caller has
+ * computed the net applied gain (ReplayGain, user volume, headroom, preamp —
+ * a PCM input has no tags, so only its own volume and preamp) and whether any
+ * EQ band is active. Returns the new chain length, or -1 when the chain does
+ * not fit. */
+static int append_dsp_stages(char *chain, int used, size_t size, double applied,
+                             const RbDspConfig *dsp, int active_eq) {
+  int volume_stage = dsp->volume != 100 || applied != 0.0;
+  if (volume_stage) {
+    double linear = pow(10.0, applied / 20.0);
+    used += snprintf(chain + (size_t)used, size - (size_t)used,
+                     ",volume=volume=%.12f", linear);
+  }
+  static const char *const eq_filter[] = {"equalizer", "lowshelf", "highshelf"};
+  for (uint32_t i = 0; i < dsp->eq_count && i < RB_EQ_BANDS; i++) {
+    if (dsp->eq[i].gain_db == 0.0)
+      continue;
+    if (dsp->eq[i].kind > 2 || (size_t)used >= size)
+      return -1;
+    double q = dsp->eq[i].q > 0.01 ? dsp->eq[i].q : 1.0;
+    used += snprintf(chain + (size_t)used, size - (size_t)used,
+                     ",%s=f=%.9g:t=q:w=%.9g:g=%.9g", eq_filter[dsp->eq[i].kind],
+                     dsp->eq[i].frequency_hz, q, dsp->eq[i].gain_db);
+  }
+  if ((size_t)used >= size)
+    return -1;
+  /* The limiter is also an FFmpeg graph stage so EQ peaks cannot wrap during
+   * the final integer conversion. It is only needed when this graph can raise
+   * a peak: an active EQ band, or a net positive gain (ReplayGain without a
+   * peak tag; with one, the headroom the caller computed already caps it at
+   * -0.1 dBFS). Otherwise the graph only attenuates, the output conversion
+   * saturates, and the limiter would cost about half the pipeline's CPU
+   * (measured on the Y2: 320k MP3 2.5% -> 1.5% of one core, 24/96 FLAC
+   * 4.6% -> 2.4%) and audibly touch every peak above -0.18 dBFS of a loud
+   * master. */
+  if (active_eq || applied > 0.0)
+    used += snprintf(chain + (size_t)used, size - (size_t)used,
+                     ",alimiter=limit=0.98:latency=1:level=0");
+  if (used <= 0 || (size_t)used >= size)
+    return -1;
+  return used;
+}
+
 static int make_filter_graph(RbMedia *m) {
   int r;
   m->graph = avfilter_graph_alloc();
@@ -759,37 +804,12 @@ static int make_filter_graph(RbMedia *m) {
   if (tempo)
     used += snprintf(chain + used, sizeof(chain) - (size_t)used,
                      ",atempo=tempo=%.4f", m->dsp.speed);
-  if (volume_stage) {
-    double linear = pow(10.0, applied / 20.0);
-    used += snprintf(chain + used, sizeof(chain) - (size_t)used,
-                     ",volume=volume=%.12f", linear);
-  }
-  static const char *const eq_filter[] = {"equalizer", "lowshelf", "highshelf"};
-  for (uint32_t i = 0; i < m->dsp.eq_count && i < RB_EQ_BANDS; i++) {
-    if (m->dsp.eq[i].gain_db == 0.0)
-      continue;
-    if (m->dsp.eq[i].kind > 2 || (size_t)used >= sizeof(chain))
-      return AVERROR(EINVAL);
-    double q = m->dsp.eq[i].q > 0.01 ? m->dsp.eq[i].q : 1.0;
-    used += snprintf(chain + used, sizeof(chain) - (size_t)used,
-                     ",%s=f=%.9g:t=q:w=%.9g:g=%.9g", eq_filter[m->dsp.eq[i].kind],
-                     m->dsp.eq[i].frequency_hz, q, m->dsp.eq[i].gain_db);
-  }
-  if ((size_t)used >= sizeof(chain))
+  used = append_dsp_stages(chain, used, sizeof(chain), applied, &m->dsp,
+                           active_eq);
+  if (used < 0)
     return AVERROR(EINVAL);
-  /* The limiter is also an FFmpeg graph stage so EQ peaks cannot wrap during
-   * the final integer conversion. It is only needed when this graph can raise
-   * a peak: an active EQ band, or a net positive gain (ReplayGain without a
-   * peak tag; with one, the headroom above already caps it at -0.1 dBFS).
-   * Otherwise the graph only attenuates, the output conversion saturates, and
-   * the limiter would cost about half the pipeline's CPU (measured on the Y2:
-   * 320k MP3 2.5% -> 1.5% of one core, 24/96 FLAC 4.6% -> 2.4%) and audibly
-   * touch every peak above -0.18 dBFS of a loud master. */
   int limiter = active_eq || applied > 0.0;
-  if (limiter)
-    used += snprintf(chain + used, sizeof(chain) - (size_t)used,
-                     ",alimiter=limit=0.98:latency=1:level=0");
-  if (used <= 0 || (size_t)used >= sizeof(chain))
+  if ((size_t)used >= sizeof(chain))
     return AVERROR(EINVAL);
   char speed[32] = "";
   if (strstr(chain, ",atempo="))
@@ -2145,4 +2165,219 @@ int rb_media_components(char *out, int size) {
   if (json_append(out, size, &used, "}") < 0)
     return AVERROR(ENOSPC);
   return used;
+}
+
+/* --- The PCM processor (Bluetooth Receiver Mode, phase 2) -----------------
+ * A persistent filter for the phone's stream: interleaved input frames (the
+ * BlueALSA capture format) go in, the same gain, EQ and limiter stages the
+ * decoder runs apply, interleaved output frames at the wired sink's rate and
+ * format come out. A PCM input has no tags: no ReplayGain, no headroom, no
+ * tempo, no crossfade — the receiver applies a profile's EQ and preamp, and
+ * the volume wheel governs the DAC's own Master rather than a software stage.
+ * The clock-drift control is libswresample's ratio compensation
+ * (rb_pcm_compensate). */
+typedef struct {
+  AVFilterGraph *graph;
+  AVFilterContext *src, *sink;
+  SwrContext *swr;
+  RbDspConfig dsp;
+  int in_rate, out_rate, in_format, out_format;
+  enum AVSampleFormat in_fmt, out_fmt;
+  size_t in_bytes, out_bytes; /* per interleaved stereo frame */
+} RbPcm;
+
+void rb_pcm_free(RbPcm *p) {
+  if (!p)
+    return;
+  swr_free(&p->swr);
+  avfilter_graph_free(&p->graph);
+  free(p);
+}
+
+int rb_pcm_new(int in_rate, int in_format, int out_rate, int out_format,
+               const RbDspConfig *dsp, RbPcm **out) {
+  int r = AVERROR(EINVAL);
+  *out = NULL;
+  if (!dsp || !out)
+    return r;
+  if (in_rate < 8000 || in_rate > 384000 || out_rate < 8000 ||
+      out_rate > 384000 || in_format < 1 || in_format > 3 ||
+      out_format < 1 || out_format > 3)
+    return r;
+  RbPcm *p = calloc(1, sizeof(*p));
+  if (!p)
+    return AVERROR(ENOMEM);
+  p->dsp = *dsp;
+  if (p->dsp.volume > 100)
+    p->dsp.volume = 100;
+  p->in_rate = in_rate;
+  p->out_rate = out_rate;
+  p->in_format = in_format;
+  p->out_format = out_format;
+  p->in_fmt = format_from_int(in_format);
+  p->out_fmt = format_from_int(out_format);
+  p->in_bytes = (size_t)av_get_bytes_per_sample(p->in_fmt) * 2;
+  p->out_bytes = (size_t)av_get_bytes_per_sample(p->out_fmt) * 2;
+
+  int active_eq = 0;
+  for (uint32_t i = 0; i < p->dsp.eq_count && i < RB_EQ_BANDS; i++)
+    active_eq |= p->dsp.eq[i].gain_db != 0.0;
+  char args[256];
+  snprintf(args, sizeof(args),
+           "time_base=1/%d:sample_rate=%d:sample_fmt=%s:channel_layout=stereo",
+           in_rate, in_rate, av_get_sample_fmt_name(p->in_fmt));
+  p->graph = avfilter_graph_alloc();
+  const AVFilter *abuffer = avfilter_get_by_name("abuffer");
+  const AVFilter *abuffersink = avfilter_get_by_name("abuffersink");
+  if (!p->graph || !abuffer || !abuffersink) {
+    r = p->graph ? AVERROR_FILTER_NOT_FOUND : AVERROR(ENOMEM);
+    goto fail;
+  }
+  p->graph->nb_threads = 1;
+  if ((r = avfilter_graph_create_filter(&p->src, abuffer, "in", args, NULL,
+                                        p->graph)) < 0)
+    goto fail;
+  if ((r = avfilter_graph_create_filter(&p->sink, abuffersink, "out",
+                                        "sample_formats=fltp:channel_layouts=stereo",
+                                        NULL, p->graph)) < 0)
+    goto fail;
+  double user = p->dsp.volume > 0
+                    ? 20.0 * log10(pow((double)p->dsp.volume / 100.0, 2.0))
+                    : -120.0;
+  double preamp = active_eq && p->dsp.preamp_db < 0.0 ? p->dsp.preamp_db : 0.0;
+  double applied = user + preamp;
+  char chain[2048];
+  int used = snprintf(chain, sizeof(chain),
+                      "aformat=sample_fmts=fltp:channel_layouts=stereo");
+  if (used < 0 || (size_t)used >= sizeof(chain))
+    goto too_long;
+  used = append_dsp_stages(chain, used, sizeof(chain), applied, &p->dsp,
+                           active_eq);
+  if (used < 0)
+    goto too_long;
+  AVFilterInOut *inputs = NULL, *outputs = NULL;
+  r = avfilter_graph_parse2(p->graph, chain, &inputs, &outputs);
+  if (r < 0)
+    goto fail;
+  if (!inputs || !outputs) {
+    r = AVERROR(EINVAL);
+  } else {
+    r = avfilter_link(p->src, 0, inputs->filter_ctx, inputs->pad_idx);
+    if (r >= 0)
+      r = avfilter_link(outputs->filter_ctx, outputs->pad_idx, p->sink, 0);
+  }
+  avfilter_inout_free(&inputs);
+  avfilter_inout_free(&outputs);
+  if (r < 0)
+    goto fail;
+  if ((r = avfilter_graph_config(p->graph, NULL)) < 0)
+    goto fail;
+
+  AVChannelLayout stereo = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+  if ((r = swr_alloc_set_opts2(&p->swr, &stereo, p->out_fmt, out_rate, &stereo,
+                               AV_SAMPLE_FMT_FLTP, in_rate, 0, NULL)) < 0)
+    goto fail;
+  /* The stream always went through the floating point graph, so a 16-bit
+   * output always dithers (the decoder's "untouched" case needs a source the
+   * graph did not touch). */
+  if ((r = av_opt_set_int(p->swr, "dither_method",
+                          p->out_fmt == AV_SAMPLE_FMT_S16
+                              ? SWR_DITHER_TRIANGULAR_HIGHPASS
+                              : SWR_DITHER_NONE,
+                          0)) < 0)
+    goto fail;
+  if ((r = swr_init(p->swr)) < 0)
+    goto fail;
+  *out = p;
+  return 0;
+too_long:
+  r = AVERROR(EINVAL);
+fail:
+  rb_pcm_free(p);
+  return r;
+}
+
+/* Feed interleaved stereo frames of the input format. The graph owns its
+ * buffers after this; the caller keeps its buffer. */
+int rb_pcm_push(RbPcm *p, const uint8_t *in, int frames) {
+  if (!p || !in)
+    return AVERROR(EINVAL);
+  if (frames <= 0)
+    return 0;
+  AVFrame *frame = av_frame_alloc();
+  if (!frame)
+    return AVERROR(ENOMEM);
+  frame->format = p->in_fmt;
+  frame->sample_rate = p->in_rate;
+  frame->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+  frame->nb_samples = frames;
+  int r = av_frame_get_buffer(frame, 0);
+  if (r >= 0) {
+    size_t bytes = p->in_bytes * (size_t)frames;
+    if ((size_t)frame->linesize[0] < bytes)
+      r = AVERROR(EINVAL);
+    else
+      memcpy(frame->data[0], in, bytes);
+  }
+  if (r >= 0)
+    r = av_buffersrc_add_frame(p->src, frame);
+  av_frame_free(&frame);
+  return r;
+}
+
+/* Take up to `frames` interleaved output frames; fewer when the graph runs
+ * dry (the phone has not started, or a pause: the caller fills silence). */
+int rb_pcm_pull(RbPcm *p, uint8_t *out, int frames) {
+  if (!p || !out)
+    return AVERROR(EINVAL);
+  if (frames <= 0)
+    return 0;
+  int written = 0;
+  while (written < frames) {
+    uint8_t *planes[1] = {out + p->out_bytes * (size_t)written};
+    /* First drain what the converter still holds, then, once it is empty,
+     * pull one filtered frame and convert it in: the conversion of a frame
+     * larger than the room left keeps its remainder buffered in the
+     * converter, which the next round's drain takes. */
+    int got = swr_convert(p->swr, planes, frames - written, NULL, 0);
+    if (got < 0)
+      return got;
+    written += got;
+    if (got > 0)
+      continue;
+    AVFrame *filtered = av_frame_alloc();
+    if (!filtered)
+      return AVERROR(ENOMEM);
+    int r = av_buffersink_get_frame(p->sink, filtered);
+    if (r == 0)
+      got = swr_convert(p->swr, planes, frames - written,
+                        (const uint8_t **)filtered->extended_data,
+                        filtered->nb_samples);
+    av_frame_free(&filtered);
+    if (r < 0 && r != AVERROR(EAGAIN) && r != AVERROR_EOF)
+      return r;
+    if (r < 0)
+      return written; /* the graph is drained (or awaiting input) */
+    if (got < 0)
+      return got;
+    written += got;
+  }
+  return written;
+}
+
+/* Adjust the resampling ratio by `delta` output samples spread over
+ * `distance` samples: the engine's clock-drift control. */
+int rb_pcm_compensate(RbPcm *p, int delta, int distance) {
+  if (!p || distance <= 0)
+    return AVERROR(EINVAL);
+  return swr_set_compensation(p->swr, delta, distance);
+}
+
+/* End of stream: let the graph drain its lookahead (the limiter's) so a pull
+ * afterwards returns everything. A new push after a flush is undefined; the
+ * caller rebuilds the processor for the next stream. */
+int rb_pcm_flush(RbPcm *p) {
+  if (!p)
+    return AVERROR(EINVAL);
+  return av_buffersrc_add_frame(p->src, NULL);
 }

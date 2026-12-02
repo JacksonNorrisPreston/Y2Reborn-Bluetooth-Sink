@@ -1,0 +1,894 @@
+//! The receiver engine (Bluetooth Receiver Mode, phase 2): the phone's A2DP
+//! stream from BlueALSA's capture PCM, through the equalizer profile, to the
+//! wired output — with the clock drift between the phone and the DAC's crystal
+//! absorbed by an elastic ring and libswresample's ratio compensation.
+//!
+//! The engine is one thread with two factories (a capture and a wired sink):
+//! the runtime decides *when* a phone's stream should play (the platform's
+//! observation: mode, the connected phone, its capture PCM, the generation)
+//! and owns the player's other rules (local playback stopped, the volume
+//! wheel); this module only bridges the one stream it was given, and reports
+//! what happened. A new generation is never reused: the runtime spawns a new
+//! engine.
+// SPDX-License-Identifier: GPL-2.0-only
+use reborn_core::{BluetoothPcm, PcmFormat};
+use reborn_media::{DspConfig, PcmProcessor};
+use reborn_observability::{Level, Observer};
+use serde_json::json;
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{channel, Receiver, Sender},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use crate::{AlsaCapture, AudioSink, WIRED_RATE};
+
+/// The capture side the engine reads. The trait exists so the ring, the drift
+/// control and the pause rules can be tested against a scripted phone on the
+/// host; `AlsaCapture` is the only product implementation. Implementations
+/// need not be `Send`: the factory that builds one runs on the engine's own
+/// thread, and the stream never leaves it.
+pub trait CaptureStream {
+    /// Read up to one buffer of frames; the buffer is whole frames of
+    /// `format()`. Ok(0): nothing to read yet (a paused phone).
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, String>;
+    /// Wait until data may have arrived, or `ms` passed: whether to look.
+    fn wait(&self, ms: u32) -> bool;
+    /// The capture's rate and sample format (the phone's negotiated stream).
+    fn rate(&self) -> u32;
+    fn format(&self) -> PcmFormat;
+    /// Frames the phone is ahead of the reader (its buffered lead).
+    fn buffered(&self) -> usize;
+}
+
+impl CaptureStream for AlsaCapture {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, String> {
+        AlsaCapture::read(self, out)
+    }
+    fn wait(&self, ms: u32) -> bool {
+        AlsaCapture::wait(self, ms)
+    }
+    fn rate(&self) -> u32 {
+        AlsaCapture::rate(self)
+    }
+    fn format(&self) -> PcmFormat {
+        AlsaCapture::format(self)
+    }
+    fn buffered(&self) -> usize {
+        AlsaCapture::delay(self)
+    }
+}
+
+/// One wired output the engine may open. Called when the phone's first data
+/// arrives (not while merely connected), and again after a pause released it;
+/// the factory's own retry covers a busy open (the player's playback may still
+/// be closing its sink).
+pub type SinkFactory = Box<dyn FnMut() -> Result<Box<dyn AudioSink>, String> + Send>;
+
+/// One capture PCM, opened from the current observation.
+pub type CaptureFactory = Box<dyn FnMut() -> Result<Box<dyn CaptureStream>, String> + Send>;
+
+/// What the runtime asked of the engine: the wheel moved — the DAC's own
+/// Master, per channel, centi-dB below full scale. Stopping is the handle's
+/// flag (its drop), not a command the thread waits for.
+enum Command {
+    SetHardwareGain(i32, i32),
+}
+
+/// What happened to the stream. Errors are typed and each has one recovery
+/// path, as the plan requires; `Ended` is always last.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// The capture PCM is open; the phone has not started its stream.
+    Waiting,
+    /// The phone's audio reached the wired output.
+    Streaming,
+    /// The phone went quiet (a pause) and the grace ended: the wired output
+    /// is released, the capture stays open for the resume.
+    Paused,
+    /// The phone's stream went away (it disconnected, or its transport
+    /// ended). The engine retries the capture while the runtime watches the
+    /// connection.
+    CaptureLost(String),
+    /// The wired output could not be opened, or failed while playing.
+    WiredFailed(String),
+    /// The drift metric: the ratio now applied, in parts per million, and
+    /// what it cost so far.
+    Drift {
+        ppm: i64,
+        underruns: u64,
+        drops: u64,
+    },
+    /// The engine ended (stopped, or an error it cannot recover from). No
+    /// event follows.
+    Ended,
+}
+
+/// The engine's timings, as the plan sets them (its §5.4/§5.5). One struct so
+/// the host tests can run the same logic in milliseconds instead of seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct Tuning {
+    /// The ring's target fill (the elastic buffer's working point).
+    pub target: Duration,
+    /// Below this the phone is treated as paused.
+    pub low: Duration,
+    /// Above this the oldest whole periods are dropped (the ring's bound).
+    pub high: Duration,
+    /// How often the drift is measured and compensated.
+    pub drift_check: Duration,
+    /// The largest ratio adjustment, in parts per million either way.
+    pub max_ppm: i64,
+    /// How much the ratio may move per check (a step must be inaudible).
+    pub slew_ppm: i64,
+    /// The gain from a fill error to the wanted ratio, ppm per millisecond.
+    pub ppm_per_ms: i64,
+    /// How long a paused phone keeps the wired output.
+    pub pause_grace: Duration,
+    /// The drift metric's period.
+    pub metric: Duration,
+    /// The wait between passes while nothing changes.
+    pub idle: Duration,
+    /// The least time between two attempts on a failed wired open.
+    pub wired_retry: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Tuning {
+        Tuning {
+            target: Duration::from_millis(100),
+            low: Duration::from_millis(40),
+            high: Duration::from_millis(180),
+            drift_check: Duration::from_millis(250),
+            max_ppm: 5000,
+            slew_ppm: 250,
+            ppm_per_ms: 80,
+            pause_grace: Duration::from_secs(3),
+            metric: Duration::from_secs(10),
+            idle: Duration::from_millis(20),
+            wired_retry: Duration::from_millis(500),
+        }
+    }
+}
+
+/// The one stream to bridge: the phone, its observed capture PCM (with the
+/// generation the runtime decided on) and the equalizer profile. The profile's
+/// volume must be 100 — the wheel governs the DAC's own Master — and its EQ
+/// and preamp are what local playback would hear.
+pub struct ReceiverSpec {
+    pub address: String,
+    pub pcm: BluetoothPcm,
+    pub dsp: DspConfig,
+    pub log: Observer,
+    pub correlation: u64,
+    pub tuning: Tuning,
+}
+
+/// The profile a receiver runs: a profile's EQ and preamp, no software volume
+/// (the wheel is the DAC's Master) and none of what a PCM stream cannot have.
+pub fn receiver_dsp(profile: &DspConfig) -> DspConfig {
+    DspConfig {
+        eq_enabled: profile.eq_enabled,
+        eq_bands: profile.eq_bands.clone(),
+        preamp_db: profile.preamp_db,
+        ..DspConfig::with_volume(100)
+    }
+}
+
+/// A running engine: stop it (the runtime drops it on a generation change, a
+/// disconnect or leaving Receiver Mode) and set the wheel's gain. The thread
+/// ends on its own when the phone's stream goes away for good.
+pub struct ReceiverHandle {
+    commands: Option<Sender<Command>>,
+    stopped: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ReceiverHandle {
+    /// Bridge one phone stream. The capture and the wired output come from
+    /// the factories (retried on their own failures); the events tell the
+    /// runtime what became of it.
+    pub fn spawn(
+        spec: ReceiverSpec,
+        capture: CaptureFactory,
+        sink: SinkFactory,
+    ) -> (ReceiverHandle, Receiver<Event>) {
+        let (commands, received) = channel();
+        let (sent, events) = channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = stopped.clone();
+        let join = thread::Builder::new()
+            .name("reborn-receiver".into())
+            .spawn(move || run(spec, &flag, received, sent, capture, sink))
+            .expect("receiver thread");
+        (
+            ReceiverHandle {
+                commands: Some(commands),
+                stopped,
+                join: Some(join),
+            },
+            events,
+        )
+    }
+
+    /// The wheel moved.
+    pub fn set_hardware_gain(&self, left_cdb: i32, right_cdb: i32) {
+        if let Some(commands) = &self.commands {
+            let _ = commands.send(Command::SetHardwareGain(left_cdb, right_cdb));
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.commands = None;
+    }
+}
+
+impl Drop for ReceiverHandle {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Frames of `rate` per `duration` (whole frames only, rounded down).
+fn frames(rate: u32, of: Duration) -> usize {
+    rate as usize * of.as_millis() as usize / 1000
+}
+
+fn run(
+    spec: ReceiverSpec,
+    stopped: &AtomicBool,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    mut capture: CaptureFactory,
+    mut sink: SinkFactory,
+) {
+    let ReceiverSpec {
+        address,
+        pcm,
+        dsp,
+        log,
+        correlation,
+        tuning,
+    } = spec;
+    let ended = |event: Event| {
+        log.emit(
+            Level::Warn,
+            "receiver",
+            "ended",
+            "the receiver engine ended",
+            Some(correlation),
+            json!({"event": format!("{event:?}")}),
+        );
+        let _ = events.send(event);
+        let _ = events.send(Event::Ended);
+    };
+
+    let mut stream = match capture() {
+        Ok(stream) => stream,
+        Err(error) => {
+            log.emit(
+                Level::Error,
+                "receiver",
+                "receiver_pcm_open",
+                &error,
+                Some(correlation),
+                json!({"address": address, "error": error}),
+            );
+            return ended(Event::CaptureLost(error));
+        }
+    };
+    let (rate, format) = (stream.rate(), stream.format());
+    let in_frame = format.bytes_per_frame();
+    let out_frame = PcmFormat::S32LE.bytes_per_frame();
+    let mut processor = match PcmProcessor::new(rate, format, WIRED_RATE, PcmFormat::S32LE, &dsp) {
+        Ok(processor) => processor,
+        Err(error) => return ended(Event::WiredFailed(error)),
+    };
+    log.emit(
+        Level::Info,
+        "receiver",
+        "started",
+        "the phone's stream is bridged to the wired output",
+        Some(correlation),
+        json!({"address": address, "rate": rate, "format": format.as_str(),
+               "generation": pcm.transport_generation}),
+    );
+    let _ = events.send(Event::Waiting);
+
+    // The elastic ring, in input frames (the phone's clock): it absorbs the
+    // drift the compensation then works off.
+    let mut ring: VecDeque<u8> = VecDeque::new();
+    let target = frames(rate, tuning.target);
+    let low = frames(rate, tuning.low);
+    let high = frames(rate, tuning.high);
+
+    let mut wired: Option<Box<dyn AudioSink>> = None;
+    // The wheel's gain, applied the moment the wired output exists (the
+    // wheel moves while a phone is merely connected too).
+    let mut gain: Option<(i32, i32)> = None;
+    let mut wired_retry_at = Instant::now();
+    let mut last_data = Instant::now();
+    let mut last_check = Instant::now();
+    let mut last_metric = Instant::now();
+    let mut ppm: i64 = 0;
+    let (mut underruns, mut drops) = (0u64, 0u64);
+    let mut capture_buf = vec![0u8; 2048 * in_frame];
+    let mut out_buf = vec![0u8; 4096 * out_frame];
+    let mut carry: Vec<u8> = Vec::new();
+    // The capture retry's backoff: 200 ms, 500 ms, 1 s, then 2 s repeating
+    // (the plan's §5.2: the phone stays connected while this runs).
+    let mut capture_backoff = 0u32;
+    let mut capture_retry_at = None;
+    let mut capture_lost: Option<String> = None;
+
+    loop {
+        if stopped.load(Ordering::Acquire) {
+            return ended(Event::Ended);
+        }
+        if let Ok(Command::SetHardwareGain(left, right)) = commands.try_recv() {
+            gain = Some((left, right));
+            if let Some(sink) = wired.as_mut() {
+                let _ = sink.set_hardware_gain(left, right);
+            }
+        }
+
+        // A lost capture waits for the phone's next Start with the backoff;
+        // the stream itself may have come back (a new generation is the
+        // runtime's to rebuild, so reopening here is the same stream).
+        if capture_lost.is_some() && capture_retry_at.is_none_or(|at| Instant::now() >= at) {
+            match capture() {
+                Ok(next) => {
+                    stream = next;
+                    capture_lost = None;
+                    capture_backoff = 0;
+                }
+                Err(_) => {
+                    capture_backoff = capture_backoff.saturating_add(1).min(4);
+                    let wait = [200, 500, 1000, 2000, 2000][capture_backoff as usize - 1];
+                    capture_retry_at = Some(Instant::now() + Duration::from_millis(wait));
+                }
+            }
+        }
+
+        // 1. Whatever the phone sent arrives in the ring — at most to its high
+        // water: past that the overflow step would drop it again, and the
+        // loop must come back to the top (the stop flag lives there), so a
+        // capture that always has data cannot keep it.
+        if capture_lost.is_none() {
+            while ring.len() < high * in_frame {
+                match stream.read(&mut capture_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        last_data = Instant::now();
+                        ring.extend(&capture_buf[..n * in_frame]);
+                    }
+                    Err(error) => {
+                        capture_lost = Some(error.clone());
+                        capture_retry_at = None;
+                        log.emit(
+                            Level::Warn,
+                            "receiver",
+                            "receiver_capture_lost",
+                            "the capture PCM went away; waiting for the next Start",
+                            Some(correlation),
+                            json!({"error": capture_lost}),
+                        );
+                        let _ = events.send(Event::CaptureLost(error));
+                        break;
+                    }
+                }
+            }
+        }
+        // The phone cannot be paused longer than its own buffer: a ring above
+        // the high water drops the oldest whole input periods (1024 frames,
+        // the capture's own period), never random frames — the drop is one
+        // clean hole, not a scatter.
+        let period = 1024 * in_frame;
+        let over = ring.len().saturating_sub(high * in_frame);
+        if over > 0 {
+            let drop = over.div_ceil(period) * period;
+            let whole = ring.drain(..drop.min(ring.len())).count();
+            drops += (whole / in_frame) as u64;
+            log.emit(
+                Level::Warn,
+                "receiver",
+                "receiver_overflow",
+                "the phone ran ahead; the oldest periods were dropped",
+                Some(correlation),
+                json!({"dropped_frames": whole / in_frame}),
+            );
+        }
+
+        // 2. The wired output opens when the phone actually plays (a ring
+        // past the low water), not while it is merely connected: the jack is
+        // the player's to give.
+        if wired.is_none() && ring.len() >= low * in_frame && Instant::now() >= wired_retry_at {
+            match sink() {
+                Ok(mut opened) => {
+                    if let Some((left, right)) = gain {
+                        let _ = opened.set_hardware_gain(left, right);
+                    }
+                    wired = Some(opened);
+                    let _ = events.send(Event::Streaming);
+                }
+                Err(error) => {
+                    wired_retry_at = Instant::now() + tuning.wired_retry;
+                    log.emit(
+                        Level::Error,
+                        "receiver",
+                        "receiver_wired_open",
+                        &error,
+                        Some(correlation),
+                        json!({"error": error}),
+                    );
+                    let _ = events.send(Event::WiredFailed(error));
+                    // The phone keeps streaming into the ring; the next pass
+                    // tries the wired output again.
+                }
+            }
+        }
+
+        // 3. The stream flows: the ring drains into the processor (only while
+        // the output is not backed up), whose equalized and resampled frames
+        // go to the wired output until it is full.
+        if wired.is_some() && carry.is_empty() && !ring.is_empty() {
+            let take = (2048 * in_frame).min(ring.len());
+            let chunk: Vec<u8> = ring.drain(..take).collect();
+            if let Err(error) = processor.push(&chunk) {
+                return ended(Event::WiredFailed(error));
+            }
+        }
+        if let Some(sink) = wired.as_mut() {
+            loop {
+                match processor.pull(&mut out_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        carry.extend_from_slice(&out_buf[..n * out_frame]);
+                        if carry.len() >= 2048 * out_frame {
+                            break;
+                        }
+                    }
+                    Err(error) => return ended(Event::WiredFailed(error)),
+                }
+            }
+            if !carry.is_empty() {
+                match sink.write(&carry) {
+                    Ok(written) => {
+                        carry.drain(..written * out_frame);
+                    }
+                    Err(error) => return ended(Event::WiredFailed(error)),
+                }
+            }
+        }
+
+        // 4. A quiet phone: silence keeps the wired output fed through the
+        // grace, then the output is released (the capture stays open for the
+        // resume; the phone's stream must not end because we went quiet).
+        if ring.is_empty() && carry.is_empty() && wired.is_some() {
+            if last_data.elapsed() > tuning.pause_grace {
+                wired = None;
+                let _ = processor.flush();
+                log.emit(
+                    Level::Info,
+                    "receiver",
+                    "receiver_paused",
+                    "the phone paused; the wired output is released",
+                    Some(correlation),
+                    json!({}),
+                );
+                let _ = events.send(Event::Paused);
+            } else if let Some(sink) = wired.as_mut() {
+                if sink.queued().unwrap_or_default() < 2048 {
+                    let silence = vec![0u8; 1024 * out_frame];
+                    if sink.write(&silence).is_ok() {
+                        underruns += 1;
+                    }
+                }
+            }
+        }
+
+        // 5. The drift control: the ring's fill against its target becomes a
+        // ratio correction, applied over the next second of output.
+        if wired.is_some() && last_check.elapsed() >= tuning.drift_check {
+            last_check = Instant::now();
+            let fill = (ring.len() / in_frame) as i64;
+            let error_ms = (fill - target as i64) * 1000 / rate.max(1) as i64;
+            let wanted = (error_ms * tuning.ppm_per_ms).clamp(-tuning.max_ppm, tuning.max_ppm);
+            let step = (wanted - ppm).clamp(-tuning.slew_ppm, tuning.slew_ppm);
+            ppm += step;
+            let distance = frames(WIRED_RATE, Duration::from_secs(1)) as u32;
+            let delta = (ppm * distance as i64 / 1_000_000) as i32;
+            let _ = processor.compensate(delta, distance);
+        }
+        if last_metric.elapsed() >= tuning.metric {
+            last_metric = Instant::now();
+            log.emit(
+                Level::Info,
+                "receiver",
+                "receiver_drift",
+                "the phone's clock against the DAC's",
+                Some(correlation),
+                json!({"ppm": ppm, "underruns": underruns, "drops": drops,
+                       "ring_ms": (ring.len() / in_frame) * 1000 / rate.max(1) as usize}),
+            );
+            let _ = events.send(Event::Drift {
+                ppm,
+                underruns,
+                drops,
+            });
+        }
+
+        // 6. Nothing to do: wait for the phone, or for the next pass (the
+        // wired side needs feeding every few periods).
+        if carry.is_empty() && ring.len() < low * in_frame {
+            let _ = stream.wait(tuning.idle.as_millis() as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reborn_observability::Observer;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex,
+    };
+
+    /// The engine's timings compressed so a scenario runs in wall time: the
+    /// same logic, milliseconds instead of seconds.
+    fn tuning() -> Tuning {
+        Tuning {
+            target: Duration::from_millis(20),
+            low: Duration::from_millis(8),
+            high: Duration::from_millis(36),
+            drift_check: Duration::from_millis(5),
+            max_ppm: 5000,
+            slew_ppm: 500,
+            ppm_per_ms: 80,
+            pause_grace: Duration::from_millis(40),
+            metric: Duration::from_millis(60),
+            idle: Duration::from_millis(1),
+            wired_retry: Duration::from_millis(5),
+        }
+    }
+
+    fn log() -> Observer {
+        static LOG: std::sync::OnceLock<Observer> = std::sync::OnceLock::new();
+        LOG.get_or_init(|| {
+            let directory =
+                std::env::temp_dir().join(format!("reborn-receiver-{}", std::process::id()));
+            std::fs::create_dir_all(&directory).unwrap();
+            Observer::new(&directory).unwrap()
+        })
+        .clone()
+    }
+
+    fn spec() -> ReceiverSpec {
+        ReceiverSpec {
+            address: "12:34:56:78:90:AB".into(),
+            pcm: BluetoothPcm {
+                object: "/org/bluealsa/hci0/dev_12_34_56_78_90_AB/a2dpsnk/source".into(),
+                device: "/org/bluez/hci0/dev_12_34_56_78_90_AB".into(),
+                transport: "A2DP-sink".into(),
+                mode: "source".into(),
+                codec: Some("SBC".into()),
+                format: Some(0x8210),
+                rate: Some(44_100),
+                channels: Some(2),
+                transport_generation: 7,
+                ..Default::default()
+            },
+            dsp: DspConfig::with_volume(100),
+            log: log(),
+            correlation: 42,
+            tuning: tuning(),
+        }
+    }
+
+    /// A scripted phone: `script` says how many frames exist to read now, or
+    /// errors the capture away.
+    struct FakeCapture {
+        rate: u32,
+        script: Box<dyn Fn() -> Result<usize, String> + Send>,
+    }
+
+    impl CaptureStream for FakeCapture {
+        fn read(&mut self, out: &mut [u8]) -> Result<usize, String> {
+            let frames = (self.script)()?.min(out.len() / 4);
+            for byte in out[..frames * 4].iter_mut() {
+                *byte = 1;
+            }
+            Ok(frames)
+        }
+        fn wait(&self, _ms: u32) -> bool {
+            std::thread::sleep(Duration::from_millis(1));
+            true
+        }
+        fn rate(&self) -> u32 {
+            self.rate
+        }
+        fn format(&self) -> PcmFormat {
+            PcmFormat::S16LE
+        }
+        fn buffered(&self) -> usize {
+            0
+        }
+    }
+
+    /// The wired output: either an infinite appetite (everything written is
+    /// gone at once) or the DAC's real-time one (frames are accepted only as
+    /// the wall clock allows), for the drift scenario.
+    struct FakeSink {
+        started: Instant,
+        accepted: AtomicU64,
+        realtime: bool,
+        written: AtomicU64,
+        silence: AtomicU64,
+        gains: Mutex<Vec<(i32, i32)>>,
+        fail: AtomicBool,
+    }
+
+    impl FakeSink {
+        fn new(realtime: bool) -> FakeSink {
+            FakeSink {
+                started: Instant::now(),
+                accepted: AtomicU64::new(0),
+                realtime,
+                written: AtomicU64::new(0),
+                silence: AtomicU64::new(0),
+                gains: Mutex::new(Vec::new()),
+                fail: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl AudioSink for FakeSink {
+        fn parameters(&self) -> crate::Parameters {
+            crate::Parameters::default()
+        }
+        fn write(&mut self, pcm: &[u8]) -> Result<usize, String> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err("wired went away".into());
+            }
+            let frames = pcm.len() / 8;
+            let take = if self.realtime {
+                let allowed =
+                    (self.started.elapsed().as_secs_f64() * f64::from(crate::WIRED_RATE)) as u64;
+                allowed.saturating_sub(self.accepted.load(Ordering::Relaxed))
+            } else {
+                u64::try_from(frames).unwrap_or(u64::MAX)
+            };
+            let take = take.min(frames as u64) as usize;
+            if take > 0 && pcm[..take * 8].iter().all(|b| *b == 0) {
+                self.silence.fetch_add(take as u64, Ordering::Relaxed);
+            }
+            self.accepted.fetch_add(take as u64, Ordering::Relaxed);
+            self.written.fetch_add(take as u64, Ordering::Relaxed);
+            Ok(take)
+        }
+        fn discard(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn delay(&self) -> u64 {
+            0
+        }
+        fn queued(&self) -> Option<u64> {
+            Some(0)
+        }
+        fn set_hardware_gain(&mut self, left_cdb: i32, right_cdb: i32) -> Result<bool, String> {
+            self.gains
+                .lock()
+                .expect("gains")
+                .push((left_cdb, right_cdb));
+            Ok(true)
+        }
+    }
+
+    fn collect(events: &Receiver<Event>, within: Duration) -> Vec<Event> {
+        let end = Instant::now() + within;
+        let mut seen = Vec::new();
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            match events.recv_timeout(left) {
+                Ok(event) => seen.push(event),
+                Err(_) => break,
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_phone_stream_flows_opens_the_output_and_pauses() {
+        // A generous window: under the full suite's parallel load the engine
+        // thread may start late, and the scenario must not depend on that.
+        let streaming_for = Duration::from_millis(250);
+        let started = Instant::now();
+        let capture = move || {
+            Ok(Box::new(FakeCapture {
+                rate: 44_100,
+                script: Box::new(move || {
+                    let frames = if Instant::now() < started + streaming_for {
+                        2048
+                    } else {
+                        0
+                    };
+                    Ok(frames)
+                }),
+            }) as Box<dyn CaptureStream>)
+        };
+        let sink = Arc::new(Mutex::new(FakeSink::new(false)));
+        let sink_view = sink.clone();
+        let factory = move || Ok(Box::new(FakeSinkView(sink_view.clone())) as Box<dyn AudioSink>);
+        let (handle, events) = ReceiverHandle::spawn(spec(), Box::new(capture), Box::new(factory));
+        handle.set_hardware_gain(-2400, -2400);
+        let seen = collect(&events, Duration::from_millis(450));
+        assert!(seen.contains(&Event::Waiting), "{seen:?}");
+        assert!(seen.contains(&Event::Streaming), "{seen:?}");
+        assert!(seen.contains(&Event::Paused), "{seen:?}");
+        assert!(
+            sink.lock().expect("sink").written.load(Ordering::Relaxed) > 0,
+            "audio reached the sink"
+        );
+        drop(handle);
+        let tail = collect(&events, Duration::from_millis(300));
+        assert_eq!(tail.last(), Some(&Event::Ended), "{tail:?}");
+        assert!(
+            !sink
+                .lock()
+                .expect("sink")
+                .gains
+                .lock()
+                .expect("gains")
+                .is_empty(),
+            "the wheel's gain reached the DAC"
+        );
+    }
+
+    /// A view of the shared fake for the factory (the engine owns the sink).
+    struct FakeSinkView(Arc<Mutex<FakeSink>>);
+
+    impl AudioSink for FakeSinkView {
+        fn parameters(&self) -> crate::Parameters {
+            self.0.lock().expect("sink").parameters()
+        }
+        fn write(&mut self, pcm: &[u8]) -> Result<usize, String> {
+            self.0.lock().expect("sink").write(pcm)
+        }
+        fn discard(&mut self) -> Result<(), String> {
+            self.0.lock().expect("sink").discard()
+        }
+        fn delay(&self) -> u64 {
+            self.0.lock().expect("sink").delay()
+        }
+        fn queued(&self) -> Option<u64> {
+            self.0.lock().expect("sink").queued()
+        }
+        fn set_hardware_gain(&mut self, left: i32, right: i32) -> Result<bool, String> {
+            self.0.lock().expect("sink").set_hardware_gain(left, right)
+        }
+    }
+
+    #[test]
+    fn a_lost_capture_is_reopened_and_the_stream_continues() {
+        // The first capture streams, then its PCM goes away; the reopened one
+        // streams on.
+        let started = Instant::now();
+        let first = Arc::new(AtomicBool::new(true));
+        let capture = move || {
+            if first.swap(false, Ordering::Relaxed) {
+                let started = started;
+                Ok(Box::new(FakeCapture {
+                    rate: 44_100,
+                    script: Box::new(move || {
+                        if Instant::now() < started + Duration::from_millis(30) {
+                            Ok(2048)
+                        } else {
+                            Err("the PCM went away".into())
+                        }
+                    }),
+                }) as Box<dyn CaptureStream>)
+            } else {
+                Ok(Box::new(FakeCapture {
+                    rate: 44_100,
+                    script: Box::new(|| Ok(2048)),
+                }) as Box<dyn CaptureStream>)
+            }
+        };
+        let sink = Arc::new(Mutex::new(FakeSink::new(false)));
+        let factory = move || {
+            let sink = sink.clone();
+            Ok(Box::new(FakeSinkView(sink)) as Box<dyn AudioSink>)
+        };
+        let (_handle, events) = ReceiverHandle::spawn(spec(), Box::new(capture), Box::new(factory));
+        let seen = collect(&events, Duration::from_millis(250));
+        assert!(
+            seen.iter().any(|e| matches!(e, Event::CaptureLost(_))),
+            "the loss was reported: {seen:?}"
+        );
+        assert!(
+            seen.contains(&Event::Streaming),
+            "the reopened capture streams: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_bursting_phone_drops_whole_periods_and_reports_the_drift() {
+        // The phone sends far more than the ring's high water at once.
+        let started = Instant::now();
+        let capture = move || {
+            Ok(Box::new(FakeCapture {
+                rate: 44_100,
+                script: Box::new(move || {
+                    let frames = if Instant::now() < started + Duration::from_millis(150) {
+                        16_384
+                    } else {
+                        0
+                    };
+                    Ok(frames)
+                }),
+            }) as Box<dyn CaptureStream>)
+        };
+        let sink = Arc::new(Mutex::new(FakeSink::new(false)));
+        let factory = move || {
+            let sink = sink.clone();
+            Ok(Box::new(FakeSinkView(sink)) as Box<dyn AudioSink>)
+        };
+        let (_handle, events) = ReceiverHandle::spawn(spec(), Box::new(capture), Box::new(factory));
+        let seen = collect(&events, Duration::from_millis(250));
+        let drift = seen
+            .iter()
+            .filter_map(|e| match e {
+                Event::Drift { drops, .. } => Some(*drops),
+                _ => None,
+            })
+            .max();
+        assert!(
+            drift.unwrap_or_default() > 0,
+            "periods were dropped: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_phone_faster_than_the_dac_is_compensated() {
+        // The phone produces 20 % more than the DAC (a realtime sink) drains;
+        // the ring grows and the compensation turns positive.
+        let started = Instant::now();
+        let sent = Arc::new(AtomicU64::new(0));
+        let sent_view = sent.clone();
+        let capture = move || {
+            let sent = sent_view.clone();
+            Ok(Box::new(FakeCapture {
+                rate: 44_100,
+                script: Box::new(move || {
+                    let produced = (Instant::now().duration_since(started).as_secs_f64()
+                        * 1.2
+                        * f64::from(44_100)) as u64;
+                    Ok(produced.saturating_sub(sent.swap(produced, Ordering::Relaxed)) as usize)
+                }),
+            }) as Box<dyn CaptureStream>)
+        };
+        let sink = Arc::new(Mutex::new(FakeSink::new(true)));
+        let factory = move || {
+            let sink = sink.clone();
+            Ok(Box::new(FakeSinkView(sink)) as Box<dyn AudioSink>)
+        };
+        let (_handle, events) = ReceiverHandle::spawn(spec(), Box::new(capture), Box::new(factory));
+        let seen = collect(&events, Duration::from_millis(600));
+        let ppm = seen
+            .iter()
+            .filter_map(|e| match e {
+                Event::Drift { ppm, .. } => Some(*ppm),
+                _ => None,
+            })
+            .max();
+        assert!(ppm.unwrap_or_default() > 100, "the ratio rose: {seen:?}");
+    }
+}

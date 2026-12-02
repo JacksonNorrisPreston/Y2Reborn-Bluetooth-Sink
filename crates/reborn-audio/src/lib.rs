@@ -1,6 +1,13 @@
 mod native;
-pub use native::{initialize_logging, wired_configure, wired_device, wired_epoch, AlsaSink};
+mod receiver;
+pub use native::{
+    initialize_logging, wired_configure, wired_device, wired_epoch, AlsaCapture, AlsaSink,
+};
 use reborn_core::{AudioOutput, BluetoothPcm, PcmFormat};
+pub use receiver::{
+    receiver_dsp, CaptureFactory, CaptureStream, Event, ReceiverHandle, ReceiverSpec, SinkFactory,
+    Tuning,
+};
 use serde::Serialize;
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Parameters {

@@ -48,6 +48,7 @@ pub const SUBSYSTEMS: &[&str] = &[
     "scrobble",
     "books",
     "video",
+    "receiver",
 ];
 pub const METRICS: &[&str] = &[
     "reborn_uptime_seconds",
