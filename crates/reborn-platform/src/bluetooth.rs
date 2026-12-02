@@ -50,6 +50,33 @@ pub struct Device {
     /// Connects by itself when it comes back (Y2Reborn #78).
     #[serde(default)]
     pub auto_connect: bool,
+    /// It sends A2DP audio (a phone: the Receiver Mode peer).
+    #[serde(default)]
+    pub sender: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BluetoothMode {
+    #[default]
+    Source,
+    Receiver,
+}
+
+/// Receiver Mode as the daemon holds it (its plan §3.3): the connected phone,
+/// its capture stream and the adapter's visibility. Absent in Source Mode.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReceiverState {
+    pub discoverable: bool,
+    pub pairable: bool,
+    #[serde(default)]
+    pub connected: Option<String>,
+    #[serde(default)]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub pcm: Option<String>,
+    pub streaming: bool,
+    pub generation: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -58,6 +85,12 @@ pub struct Status {
     pub powered: bool,
     pub discovering: bool,
     pub bluealsa: bool,
+    /// The radio's role (an older daemon: source).
+    #[serde(default)]
+    pub mode: BluetoothMode,
+    /// Receiver Mode's state; none in Source Mode.
+    #[serde(default)]
+    pub receiver: Option<ReceiverState>,
     pub pcms: Vec<BluetoothPcm>,
     #[serde(default)]
     pub codec_policy: Option<crate::codecs::Session>,
@@ -96,6 +129,34 @@ impl Status {
             .find(|pcm| pcm.is_a2dp_playback_for(&device.path))
             .cloned()
             .ok_or("BlueALSA playback PCM not ready; retry after connection completes".into())
+    }
+
+    /// The phone's capture PCM (Receiver Mode): what the bridge records.
+    /// Mirrors `playback_pcm` — the connected peer, BlueALSA up, the capture
+    /// stream present and identified by its generation.
+    pub fn capture_pcm(&self, address: &str) -> Result<BluetoothPcm, String> {
+        let receiver = self.receiver.as_ref().ok_or("Receiver Mode is not on")?;
+        let device = self
+            .devices
+            .iter()
+            .find(|d| d.address.eq_ignore_ascii_case(address) && d.connected && d.sender)
+            .ok_or("connected phone required")?;
+        if !self.bluealsa {
+            return Err("BlueALSA unavailable".into());
+        }
+        let pcm = self
+            .pcms
+            .iter()
+            .find(|pcm| pcm.is_a2dp_capture_for(&device.path))
+            .cloned()
+            .ok_or("BlueALSA capture PCM not ready; retry after the phone starts")?;
+        if pcm.transport_generation == 0 {
+            return Err("capture PCM has no observed transport epoch".into());
+        }
+        if receiver.generation != 0 && receiver.generation != pcm.transport_generation {
+            return Err("capture PCM changed; a new bridge follows it".into());
+        }
+        Ok(pcm)
     }
 
     /// The codec actually negotiated for `path`'s playback transport.
@@ -257,6 +318,12 @@ pub enum Command {
     },
     /// The name other devices list the player by; empty: the standard name (#217).
     Name(String),
+    /// The radio's role (Receiver Mode's switch; the daemon keeps it).
+    Mode(BluetoothMode),
+    /// Receiver Mode: show the player to phones, or hide it.
+    ReceiverPairing(bool),
+    /// A transport command for the connected phone (AVRCP).
+    Media(reborn_core::MediaAction),
     Stop,
 }
 
@@ -572,6 +639,23 @@ impl Client {
                 on,
             },
             Command::Name(name) => Request::DeviceName { name },
+            Command::Mode(mode) => Request::Mode {
+                mode: match mode {
+                    BluetoothMode::Source => radiod::Mode::Source,
+                    BluetoothMode::Receiver => radiod::Mode::Receiver,
+                },
+                persist: true,
+            },
+            Command::ReceiverPairing(on) => Request::ReceiverPairing { on },
+            Command::Media(action) => Request::MediaControl {
+                action: match action {
+                    reborn_core::MediaAction::Play => radiod::MediaAction::Play,
+                    reborn_core::MediaAction::Pause => radiod::MediaAction::Pause,
+                    reborn_core::MediaAction::Toggle => radiod::MediaAction::Toggle,
+                    reborn_core::MediaAction::Next => radiod::MediaAction::Next,
+                    reborn_core::MediaAction::Previous => radiod::MediaAction::Previous,
+                },
+            },
             Command::Refresh | Command::Stop => return None,
         })
     }
@@ -602,6 +686,7 @@ fn status_from(state: &radiod::Bluetooth) -> Status {
             trusted: d.trusted,
             connected: d.connected,
             audio: d.audio,
+            sender: d.sender,
             volume: d.volume,
             transport: d.transport.clone(),
             settling: d.connected && d.audio && d.link != Link::Ready,
@@ -622,6 +707,19 @@ fn status_from(state: &radiod::Bluetooth) -> Status {
         powered: state.powered,
         discovering: state.discovering,
         bluealsa: state.bluealsa,
+        mode: match state.mode {
+            radiod::Mode::Source => BluetoothMode::Source,
+            radiod::Mode::Receiver => BluetoothMode::Receiver,
+        },
+        receiver: state.receiver.as_ref().map(|r| ReceiverState {
+            discoverable: r.discoverable,
+            pairable: r.pairable,
+            connected: r.connected.clone(),
+            codec: r.codec.clone(),
+            pcm: r.pcm.clone(),
+            streaming: r.streaming,
+            generation: r.generation,
+        }),
         pcms: state.pcms.iter().map(pcm_from).collect(),
         codec_policy: state
             .codec

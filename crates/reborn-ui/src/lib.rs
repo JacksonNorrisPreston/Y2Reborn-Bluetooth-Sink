@@ -487,6 +487,8 @@ pub struct Ui {
     pub notice_until: Option<Instant>,
     pub wifi: WifiView,
     pub bluetooth: BluetoothView,
+    /// Receiver Mode: a phone's stream is being bridged to the wired output.
+    pub receiver_streaming: bool,
     pub radio: RadioView,
     pub lastfm: LastFmView,
     pub share: ShareView,

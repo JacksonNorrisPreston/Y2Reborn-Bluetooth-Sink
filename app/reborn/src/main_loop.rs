@@ -313,6 +313,10 @@ pub(crate) fn run() -> Result<(), String> {
         bluetooth,
         wifi_state: Default::default(),
         bt_state: Default::default(),
+        receiver: None,
+        receiver_events: None,
+        receiver_generation: 0,
+        receiver_address: String::new(),
         bt_volume: BtVolume::default(),
         graphics,
         graphics_recovery: graphics_recovery::Recovery::default(),
@@ -1636,6 +1640,7 @@ impl MainLoop {
         }
         rt.radio_tick();
         rt.whats_new_tick();
+        rt.receiver_tick();
         rt.lost_peer_tick();
         rt.scrobble_tick();
         rt.note_history();
@@ -1646,61 +1651,70 @@ impl MainLoop {
     fn bluetooth(&mut self, rt: &mut Runtime) {
         let mut bt_lost: Option<String> = None;
         let mut snapshots = 0u32;
-        if let Some(service) = &rt.bluetooth {
-            while let Ok(s) = service.events.try_recv() {
-                snapshots += 1;
-                // Each snapshot, not only the last of a pass: a drop and the reconnect
-                // that follows it must start the peer's connection over.
-                self.auto_output.observe(&s);
-                self.auto_output.log_peers(&self.log, &s);
-                // Several snapshots can arrive in one tick (after a wake, or a
-                // burst when a peer drops): a later one must not hide an earlier
-                // disconnect (reports 61caa81e/297f1032: output stayed Bluetooth
-                // and every Play failed until a restart). A status without the
-                // adapter (Bluetooth restarting, the radio daemon away) is not a
-                // disconnect: taking it for one emptied the library (Y2Reborn #92).
-                if let AudioOutput::Bluetooth(address) = &rt.model.output {
-                    if s.available
-                        && rt.bt_state.available
-                        && rt
-                            .bt_state
-                            .devices
-                            .iter()
-                            .any(|d| &d.address == address && d.connected)
-                        && !s
-                            .devices
-                            .iter()
-                            .any(|d| &d.address == address && d.connected)
-                    {
-                        bt_lost = Some(address.clone());
-                    }
+        let statuses: Vec<bluetooth::Status> = match &rt.bluetooth {
+            Some(service) => {
+                let mut seen = Vec::new();
+                while let Ok(s) = service.events.try_recv() {
+                    snapshots += 1;
+                    // Each snapshot, not only the last of a pass: a drop and the reconnect
+                    // that follows it must start the peer's connection over.
+                    self.auto_output.observe(&s);
+                    self.auto_output.log_peers(&self.log, &s);
+                    seen.push(s);
                 }
-                let view = bluetooth_view(&s);
-                let facts = s.diagnostic_facts();
-                if view != rt.ui.bluetooth || facts != rt.model.platform.bluetooth_facts {
-                    rt.ui.bluetooth = view;
-                    rt.model.platform.bluetooth_facts = facts;
-                    rt.dirty.mark_render();
-                }
-                let pairing = s.pending.as_ref().map(|p| {
-                    let name = s
+                seen
+            }
+            None => Vec::new(),
+        };
+        for s in statuses {
+            // Several snapshots can arrive in one tick (after a wake, or a
+            // burst when a peer drops): a later one must not hide an earlier
+            // disconnect (reports 61caa81e/297f1032: output stayed Bluetooth
+            // and every Play failed until a restart). A status without the
+            // adapter (Bluetooth restarting, the radio daemon away) is not a
+            // disconnect: taking it for one emptied the library (Y2Reborn #92).
+            if let AudioOutput::Bluetooth(address) = &rt.model.output {
+                if s.available
+                    && rt.bt_state.available
+                    && rt
+                        .bt_state
                         .devices
                         .iter()
-                        .find(|d| d.path == p.device)
-                        .map(|d| d.name.as_str())
-                        .unwrap_or("Bluetooth device");
-                    format!(
-                        "{name} shows code {}. Pair only if the code matches.",
-                        p.display
-                    )
-                });
-                if pairing != rt.ui.pairing {
-                    rt.ui.pairing_focus = 1;
-                    rt.dirty.mark_render();
+                        .any(|d| &d.address == address && d.connected)
+                    && !s
+                        .devices
+                        .iter()
+                        .any(|d| &d.address == address && d.connected)
+                {
+                    bt_lost = Some(address.clone());
                 }
-                rt.ui.pairing = pairing;
-                rt.bt_state = s;
             }
+            let view = bluetooth_view(&s);
+            let facts = s.diagnostic_facts();
+            if view != rt.ui.bluetooth || facts != rt.model.platform.bluetooth_facts {
+                rt.ui.bluetooth = view;
+                rt.model.platform.bluetooth_facts = facts;
+                rt.dirty.mark_render();
+            }
+            let pairing = s.pending.as_ref().map(|p| {
+                let name = s
+                    .devices
+                    .iter()
+                    .find(|d| d.path == p.device)
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("Bluetooth device");
+                format!(
+                    "{name} shows code {}. Pair only if the code matches.",
+                    p.display
+                )
+            });
+            if pairing != rt.ui.pairing {
+                rt.ui.pairing_focus = 1;
+                rt.dirty.mark_render();
+            }
+            rt.ui.pairing = pairing;
+            rt.bt_state = s;
+            rt.receiver_follow_status();
         }
         if snapshots > 1 {
             self.log.emit(

@@ -324,6 +324,12 @@ struct Runtime {
     bluetooth: Option<bluetooth::Bluetooth>,
     wifi_state: wifi::Status,
     bt_state: bluetooth::Status,
+    /// The receiver engine bridging a phone's stream to the wired output
+    /// (Receiver Mode, phase 2): one engine per stream generation.
+    receiver: Option<reborn_audio::ReceiverHandle>,
+    receiver_events: Option<std::sync::mpsc::Receiver<reborn_audio::Event>>,
+    receiver_generation: u64,
+    receiver_address: String,
     bt_volume: BtVolume,
     graphics: Option<Renderer>,
     graphics_recovery: graphics_recovery::Recovery,

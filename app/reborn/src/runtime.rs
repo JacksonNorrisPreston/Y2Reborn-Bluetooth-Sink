@@ -11,6 +11,7 @@ mod idle;
 mod platform;
 mod queue;
 mod radio;
+mod receiver;
 mod saver;
 mod sleep;
 mod themes;

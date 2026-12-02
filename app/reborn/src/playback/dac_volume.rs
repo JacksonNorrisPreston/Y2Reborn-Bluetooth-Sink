@@ -24,7 +24,7 @@ struct DacVolumeSink {
 /// `sink`, with the volume in the DAC where it can be: a wired headphone sink that reports the
 /// headphone level it got (a kernel with the level control) and takes a Master. The speaker,
 /// Bluetooth and kernels without the level control are returned as they are.
-pub(super) fn engage(
+pub(crate) fn engage(
     mut sink: Box<dyn AudioSink>,
     volume: &Arc<AtomicU8>,
     balance: &Arc<AtomicI8>,

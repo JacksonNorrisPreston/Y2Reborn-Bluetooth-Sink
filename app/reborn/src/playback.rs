@@ -243,9 +243,9 @@ pub struct Playback {
     #[cfg(test)]
     event_sender: SyncSender<PlaybackEvent>,
     epoch: Arc<AtomicU64>,
-    volume: Arc<AtomicU8>,
+    pub(crate) volume: Arc<AtomicU8>,
     /// Left/right balance in dB, -10..=10 (negative: the left is louder).
-    balance: Arc<AtomicI8>,
+    pub(crate) balance: Arc<AtomicI8>,
     /// Paused in place: the audio thread stops writing and pauses the open
     /// device; the decoder waits on the full queue. Resume is instant.
     hold: Arc<AtomicBool>,

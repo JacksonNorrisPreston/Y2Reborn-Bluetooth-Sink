@@ -100,6 +100,17 @@ pub fn queue_window(len: usize, selected: usize, cap: usize) -> std::ops::Range<
 /// songs, the source's order and name, and the history.
 pub const SESSION_SCHEMA_VERSION: u32 = 3;
 pub const SESSION_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// A transport command for the connected phone (AVRCP), as the UI sends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaAction {
+    Play,
+    Pause,
+    Toggle,
+    Next,
+    Previous,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RadioScan {
