@@ -292,10 +292,19 @@ impl Ui {
     /// exactly one row, item or value per detent.
     pub(crate) fn wheel(&mut self, m: &mut AppModel, tracks: &[Track], suggested: i32) -> Effect {
         let direction = suggested.signum();
-        if m.navigation.modal.is_none() && m.screen == Screen::NowPlaying && m.current().is_some() {
+        // The receiver's Now Playing has no local track; the wheel still takes
+        // the Now Playing branch (the layout's wheel — the volume by default).
+        // Without this it scrolled an empty page and did nothing on the phone's
+        // stream (the phase-4 ear row, 2026-12-03).
+        let receiving = self.bluetooth.receiver_phone().is_some();
+        if m.navigation.modal.is_none()
+            && m.screen == Screen::NowPlaying
+            && (m.current().is_some() || receiving)
+        {
             // The layout's Now Playing wheel (Customize > Buttons; #34): seeking moves through
             // the song as holding Previous/Next does, small steps first. A station has no place
-            // to move to: its wheel stays the volume. (The router does the same for the wheel.)
+            // to move to: its wheel stays the volume, and the receiver's stream is the same —
+            // the phone's music is not ours to seek. (The router does the same for the wheel.)
             use reborn_core::buttons::{Command, Control, Gesture, Layer};
             let control = if direction > 0 {
                 Control::WheelForward
@@ -309,7 +318,7 @@ impl Ui {
                     .resolve(Layer::NowPlaying, control, Gesture::Press);
             let station = m.current().is_some_and(Track::is_radio);
             return match command {
-                Command::SeekForward | Command::SeekBack if !station => {
+                Command::SeekForward | Command::SeekBack if !station && !receiving => {
                     Effect::Seek(i64::from(direction))
                 }
                 Command::Nothing | Command::ScrollForward | Command::ScrollBack => Effect::None,

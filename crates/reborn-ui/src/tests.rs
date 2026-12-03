@@ -2535,6 +2535,28 @@ fn a_fast_spin_stops_at_the_end_of_a_long_list_before_wrapping() {
 }
 
 #[test]
+fn the_wheel_is_the_volume_on_the_receivers_now_playing() {
+    // No local track in Receiver Mode: the phone's stream is what Now Playing
+    // shows, and the wheel is the volume there too — not a scroll of an empty
+    // page (the phase-4 ear row: the wheel did nothing on the phone's stream).
+    let mut ui = radios();
+    ui.bluetooth = receiver_bluetooth();
+    let mut m = AppModel {
+        screen: Screen::NowPlaying,
+        ..Default::default()
+    };
+    assert!(m.current().is_none(), "the receiver has no local track");
+    assert_eq!(
+        ui.model_action(&mut m, Action::WheelClockwise(4)),
+        Effect::AdjustVolume(2)
+    );
+    assert_eq!(
+        ui.model_action(&mut m, Action::WheelCounterClockwise(1)),
+        Effect::AdjustVolume(-2)
+    );
+}
+
+#[test]
 fn now_playing_wheel_is_a_fixed_volume_step_and_select_opens_options() {
     let mut ui = radios();
     let mut m = app(Screen::NowPlaying);
