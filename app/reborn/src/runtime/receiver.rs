@@ -8,6 +8,20 @@ use crate::*;
 use reborn_audio::{Event, ReceiverHandle, ReceiverSpec};
 use reborn_core::AudioOutput;
 
+/// The receiver's DSP: the EQ the owner chose — a profile with its preamp, or
+/// the bands — and no software volume (the wheel is the DAC's Master through
+/// the sink's wrapper). Built when the bridge starts; a change while the phone
+/// streams restarts the bridge (`reload_dsp`), as a local reload restarts its
+/// track.
+fn receiver_dsp(eq: &Option<(f32, Vec<reborn_core::EqBand>)>) -> reborn_media::DspConfig {
+    reborn_audio::receiver_dsp(&reborn_media::DspConfig {
+        eq_enabled: eq.is_some(),
+        preamp_db: eq.as_ref().map_or(0.0, |(preamp, _)| *preamp),
+        eq_bands: eq.clone().map(|(_, bands)| bands).unwrap_or_default(),
+        ..reborn_media::DspConfig::with_volume(100)
+    })
+}
+
 impl Runtime {
     /// Follow the Bluetooth status: a phone streaming in Receiver Mode gets a
     /// bridge; the end of its stream (a disconnect, a mode change, a new
@@ -49,13 +63,7 @@ impl Runtime {
             self.pause();
         }
         let eq = self.model.settings.active_eq();
-        let dsp = reborn_media::DspConfig {
-            volume: 100,
-            eq_enabled: eq.is_some(),
-            preamp_db: eq.as_ref().map_or(0.0, |(preamp, _)| *preamp),
-            eq_bands: eq.map(|(_, bands)| bands).unwrap_or_default(),
-            ..reborn_media::DspConfig::with_volume(100)
-        };
+        let dsp = receiver_dsp(&eq);
         let spec = ReceiverSpec {
             address: address.clone(),
             pcm: pcm.clone(),
@@ -77,10 +85,24 @@ impl Runtime {
             )
             .map(|capture| Box::new(capture) as Box<dyn reborn_audio::CaptureStream>)
         });
+        // The wheel on the phone's stream: the wired sink gets the same
+        // DAC-volume wrapper as local playback, sharing the live volume and
+        // balance the wheel (and the balance setting) move — the Master
+        // follows them at every write. Before this the bridge's volume was
+        // pinned at the DAC's own level and the wheel did nothing on the
+        // phone's stream (the phase-4 ear row, 2026-12-03).
+        let wheel_volume = self.playback.volume.clone();
+        let wheel_balance = self.playback.balance.clone();
         let sink: reborn_audio::SinkFactory = Box::new(move || {
             let sink =
                 reborn_audio::AlsaSink::open(&AudioOutput::Wired, sink_log.clone(), correlation)?;
-            Ok(Box::new(sink) as Box<dyn reborn_audio::AudioSink>)
+            Ok(crate::playback::dac_volume::engage(
+                Box::new(sink),
+                &wheel_volume,
+                &wheel_balance,
+                &sink_log,
+                correlation,
+            ))
         });
         let (handle, events) = ReceiverHandle::spawn(spec, capture, sink);
         self.receiver = Some(handle);
@@ -165,5 +187,30 @@ impl Runtime {
             self.ui.flash(text);
             self.dirty.mark_render();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::receiver_dsp;
+    use reborn_core::EqBand;
+
+    #[test]
+    fn the_receivers_dsp_carries_the_eq_and_never_a_software_volume() {
+        // A profile (or bands) with its preamp is what the bridge hears; the
+        // wheel's volume is the DAC's Master through the sink's wrapper, so
+        // the DSP stays at 100 — an EQ change while receiving restarts the
+        // bridge to pick this up (the phase-4 ear row: the wheel did nothing
+        // and the bassboost never reached the running stream).
+        let bands = vec![EqBand::default()];
+        let with = receiver_dsp(&Some((-6.0, bands.clone())));
+        assert!(with.eq_enabled);
+        assert_eq!(with.preamp_db, -6.0);
+        assert_eq!(with.eq_bands, bands);
+        assert_eq!(with.volume, 100, "the DAC owns the volume");
+        let flat = receiver_dsp(&None);
+        assert!(!flat.eq_enabled);
+        assert!(flat.eq_bands.is_empty());
+        assert_eq!(flat.volume, 100);
     }
 }

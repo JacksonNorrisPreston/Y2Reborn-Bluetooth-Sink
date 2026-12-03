@@ -73,13 +73,6 @@ pub type SinkFactory = Box<dyn FnMut() -> Result<Box<dyn AudioSink>, String> + S
 /// One capture PCM, opened from the current observation.
 pub type CaptureFactory = Box<dyn FnMut() -> Result<Box<dyn CaptureStream>, String> + Send>;
 
-/// What the runtime asked of the engine: the wheel moved — the DAC's own
-/// Master, per channel, centi-dB below full scale. Stopping is the handle's
-/// flag (its drop), not a command the thread waits for.
-enum Command {
-    SetHardwareGain(i32, i32),
-}
-
 /// What happened to the stream. Errors are typed and each has one recovery
 /// path, as the plan requires; `Ended` is always last.
 #[derive(Debug, Clone, PartialEq)]
@@ -180,10 +173,11 @@ pub fn receiver_dsp(profile: &DspConfig) -> DspConfig {
 }
 
 /// A running engine: stop it (the runtime drops it on a generation change, a
-/// disconnect or leaving Receiver Mode) and set the wheel's gain. The thread
-/// ends on its own when the phone's stream goes away for good.
+/// disconnect or leaving Receiver Mode). The thread ends on its own when the
+/// phone's stream goes away for good. The wheel's volume is not here: the
+/// factory's wired sink carries it (the DAC-volume wrapper), following the
+/// live volume and balance at every write.
 pub struct ReceiverHandle {
-    commands: Option<Sender<Command>>,
     stopped: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -197,17 +191,15 @@ impl ReceiverHandle {
         capture: CaptureFactory,
         sink: SinkFactory,
     ) -> (ReceiverHandle, Receiver<Event>) {
-        let (commands, received) = channel();
         let (sent, events) = channel();
         let stopped = Arc::new(AtomicBool::new(false));
         let flag = stopped.clone();
         let join = thread::Builder::new()
             .name("reborn-receiver".into())
-            .spawn(move || run(spec, &flag, received, sent, capture, sink))
+            .spawn(move || run(spec, &flag, sent, capture, sink))
             .expect("receiver thread");
         (
             ReceiverHandle {
-                commands: Some(commands),
                 stopped,
                 join: Some(join),
             },
@@ -215,16 +207,8 @@ impl ReceiverHandle {
         )
     }
 
-    /// The wheel moved.
-    pub fn set_hardware_gain(&self, left_cdb: i32, right_cdb: i32) {
-        if let Some(commands) = &self.commands {
-            let _ = commands.send(Command::SetHardwareGain(left_cdb, right_cdb));
-        }
-    }
-
     fn stop(&mut self) {
         self.stopped.store(true, Ordering::Release);
-        self.commands = None;
     }
 }
 
@@ -245,7 +229,6 @@ fn frames(rate: u32, of: Duration) -> usize {
 fn run(
     spec: ReceiverSpec,
     stopped: &AtomicBool,
-    commands: Receiver<Command>,
     events: Sender<Event>,
     mut capture: CaptureFactory,
     mut sink: SinkFactory,
@@ -319,9 +302,6 @@ fn run(
     let mut processor: Option<PcmProcessor> = None;
     let mut out_frame = 0usize;
     let mut out_buf: Vec<u8> = Vec::new();
-    // The wheel's gain, applied the moment the wired output exists (the
-    // wheel moves while a phone is merely connected too).
-    let mut gain: Option<(i32, i32)> = None;
     let mut wired_retry_at = Instant::now();
     let mut last_data = Instant::now();
     let mut last_check = Instant::now();
@@ -343,12 +323,6 @@ fn run(
     loop {
         if stopped.load(Ordering::Acquire) {
             return ended(Event::Ended);
-        }
-        if let Ok(Command::SetHardwareGain(left, right)) = commands.try_recv() {
-            gain = Some((left, right));
-            if let Some(sink) = wired.as_mut() {
-                let _ = sink.set_hardware_gain(left, right);
-            }
         }
 
         // A lost capture waits for the phone's next Start with the backoff;
@@ -434,10 +408,7 @@ fn run(
         // the player's to give.
         if wired.is_none() && ring.len() >= low * in_frame && Instant::now() >= wired_retry_at {
             match sink() {
-                Ok(mut opened) => {
-                    if let Some((left, right)) = gain {
-                        let _ = opened.set_hardware_gain(left, right);
-                    }
+                Ok(opened) => {
                     // The processor's output is what THIS sink writes: the
                     // wired DAC may have fallen back from the preferred
                     // 32-bit to its 16-bit path (the playback's plan allows
@@ -826,7 +797,6 @@ mod tests {
         let sink_view = sink.clone();
         let factory = move || Ok(Box::new(FakeSinkView(sink_view.clone())) as Box<dyn AudioSink>);
         let (handle, events) = ReceiverHandle::spawn(spec(), Box::new(capture), Box::new(factory));
-        handle.set_hardware_gain(-2400, -2400);
         let seen = collect(&events, Duration::from_millis(450));
         assert!(seen.contains(&Event::Waiting), "{seen:?}");
         assert!(seen.contains(&Event::Streaming), "{seen:?}");
@@ -838,15 +808,17 @@ mod tests {
         drop(handle);
         let tail = collect(&events, Duration::from_millis(300));
         assert_eq!(tail.last(), Some(&Event::Ended), "{tail:?}");
+        // The engine sends no gain of its own: the volume travels with the
+        // factory's sink (the DAC-volume wrapper), which the fake records —
+        // an engine-side push would now be a bug, not the wheel.
         assert!(
-            !sink
-                .lock()
+            sink.lock()
                 .expect("sink")
                 .gains
                 .lock()
                 .expect("gains")
                 .is_empty(),
-            "the wheel's gain reached the DAC"
+            "the engine must not touch the Master: the sink's wrapper owns it"
         );
     }
 

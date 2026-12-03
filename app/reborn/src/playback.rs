@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod click;
-mod dac_volume;
+pub(crate) mod dac_volume;
 mod decode;
 mod media_state;
 mod output;

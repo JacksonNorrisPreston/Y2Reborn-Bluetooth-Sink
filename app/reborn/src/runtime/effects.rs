@@ -462,6 +462,14 @@ impl Runtime {
         } else if self.playback.is_held() {
             self.release_hold();
         }
+        // The receiver's DSP graph is built when its bridge starts; a change
+        // while the phone streams ends the bridge, and the next status pass
+        // starts a fresh one with the new graph (the same restart a local
+        // reload gives its track). Before this an EQ change reached only the
+        // next reconnect (the phase-4 ear row, 2026-12-03).
+        if self.receiver.is_some() {
+            self.receiver_stop();
+        }
         self.checkpoint();
         Ok(())
     }
