@@ -387,6 +387,12 @@ struct Runtime {
     /// (kept after a failed decode, so a broken logo is not retried).
     radio_art: Option<u64>,
     radio_art_pending: Option<u64>,
+    /// The phone's cover art accepted as the receiver Now Playing's picture,
+    /// and one being decoded (kept after a failed decode, so a broken image is
+    /// not retried while its handle stays). Phase 5: the radio daemon pulls the
+    /// JPEG over Bluetooth; the player only decodes it.
+    receiver_art: Option<u64>,
+    receiver_art_pending: Option<u64>,
     /// The key of the picture asked for the song restored at boot (see `track_art`).
     resume_art: Option<u64>,
     /// Playlist files are read and written on their own thread.

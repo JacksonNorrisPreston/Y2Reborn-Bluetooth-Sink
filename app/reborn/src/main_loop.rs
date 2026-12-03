@@ -355,6 +355,8 @@ pub(crate) fn run() -> Result<(), String> {
         },
         radio_art: None,
         radio_art_pending: None,
+        receiver_art: None,
+        receiver_art_pending: None,
         resume_art: None,
         art_owner: None,
         art_held: None,
@@ -896,6 +898,19 @@ impl MainLoop {
                 };
                 if self.performance.enabled() {
                     self.performance.record("artwork", json!({"decode_ms":reply.decode_ms,"cache_hit":reply.cache_hit,"pixels":reply.rgba.as_ref().map(Vec::len)}));
+                }
+                if reply.full && rt.receiver_art == Some(reply.thumb) {
+                    // The phone's cover art as the receiver Now Playing's picture and colour
+                    // (phase 5): pulled over Bluetooth by the radio daemon, decoded here.
+                    if reply.rgba.is_some() {
+                        rt.receiver_art_pending = None;
+                        rt.ui.show_receiver_art(true);
+                    }
+                    if let Some(rgba) = reply.rgba.filter(|_| rt.graphics.is_some()) {
+                        rt.ui.accent = reborn_ui::art::accent_from_rgba(&rgba);
+                        logo = Some((rgba, None));
+                    }
+                    continue;
                 }
                 if reply.full && rt.radio_art == Some(reply.thumb) {
                     // The station's logo as Now Playing's picture and colour.
@@ -1704,9 +1719,11 @@ impl MainLoop {
                 if media != was {
                     rt.ui.note_receiver_media();
                 }
+                let artwork = media.and_then(|m| m.artwork.clone());
                 rt.ui.bluetooth = view;
                 rt.model.platform.bluetooth_facts = facts;
                 rt.dirty.mark_render();
+                self.receiver_art(rt, artwork);
             }
             let pairing = s.pending.as_ref().map(|p| {
                 let name = s
@@ -1780,6 +1797,41 @@ impl MainLoop {
                 }
                 rt.dirty.mark_render();
             }
+        }
+    }
+
+    /// The phone's cover art (phase 5): the radio daemon pulls the JPEG over Bluetooth and
+    /// publishes its cache path; the player decodes that file off-thread, as a station's logo
+    /// is decoded, and shows it as the receiver Now Playing's picture. A path that changed is
+    /// a new picture; no path is no art — while a pull runs (or after a failed one) the pane
+    /// falls back to the phone's initials rather than showing a stale album. No network is
+    /// involved at any point.
+    fn receiver_art(&mut self, rt: &mut Runtime, artwork: Option<String>) {
+        let Some((key, path)) = artwork.map(|path| (reborn_core::receiver_art_key(&path), path))
+        else {
+            if rt.receiver_art.is_some() || rt.ui.receiver_art() {
+                rt.receiver_art = None;
+                rt.receiver_art_pending = None;
+                rt.ui.show_receiver_art(false);
+                rt.dirty.mark_render();
+            }
+            return;
+        };
+        // Asked already (or shown): the key stays until the path changes, so a moving
+        // position does not re-decode the same image, and a failed decode is not retried.
+        if rt.receiver_art == Some(key) || rt.receiver_art_pending == Some(key) {
+            return;
+        }
+        rt.receiver_art = Some(key);
+        rt.receiver_art_pending = Some(key);
+        rt.ui.show_receiver_art(false);
+        rt.dirty.mark_render();
+        if let Some(worker) = &mut rt.thumbs {
+            worker.want_cover(artwork::Job {
+                thumb: key,
+                art: artwork::Art::Receiver(path.into()),
+                cache: rt.root.join("cache"),
+            });
         }
     }
 

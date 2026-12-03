@@ -97,6 +97,18 @@ pub struct Media {
     pub track_number: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number_of_tracks: Option<u32>,
+    /// The phone's cover-art OBEX server's port, when the daemon's own `bluetoothd -E` argv
+    /// exposes it. Diagnostics; the daemon does the pulling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obex_port: Option<u16>,
+    /// The current track's cover-art handle, when the phone sends one (only while the
+    /// daemon's cover-art client is connected; the handle names the image, not the track).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub img_handle: Option<String>,
+    /// The artwork the daemon pulled for the current handle, when it has one: the cached
+    /// JPEG file the player decodes. No network fetch is ever involved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<Artwork>,
 }
 
 impl Media {
@@ -107,6 +119,18 @@ impl Media {
             "playing" | "forward-seek" | "reverse-seek"
         )
     }
+}
+
+/// One cover-art image the daemon pulled over the Bluetooth link (BIP GetLinkedThumbnail:
+/// the AVRCP cover-art feature's mandated 200×200 JPEG) and cached for the player to read.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Artwork {
+    /// The handle the image was pulled for.
+    pub handle: String,
+    /// The cached JPEG file's path.
+    pub path: String,
+    /// The image's size in bytes.
+    pub bytes: u32,
 }
 
 /// Receiver Mode as the daemon holds it (its plan §3.3): the connected phone,
@@ -831,6 +855,13 @@ fn status_from(state: &radiod::Bluetooth) -> Status {
                 duration_ms: m.duration_ms,
                 track_number: m.track_number,
                 number_of_tracks: m.number_of_tracks,
+                obex_port: m.obex_port,
+                img_handle: m.img_handle.clone(),
+                artwork: m.artwork.as_ref().map(|a| Artwork {
+                    handle: a.handle.clone(),
+                    path: a.path.clone(),
+                    bytes: a.bytes,
+                }),
             }),
         }),
         pcms: state.pcms.iter().map(pcm_from).collect(),

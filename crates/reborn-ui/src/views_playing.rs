@@ -293,15 +293,30 @@ pub fn receiver_now_playing(c: &mut Canvas, ui: &Ui, m: &AppModel, interactive: 
     let media = receiver.media.as_ref();
     let phone = receiver.phone.clone().unwrap_or_default();
     let playing = media.is_some_and(ReceiverMedia::playing);
-    // The player's own accent: the phone's stream has no cover to take a colour from.
-    let accent = color::ACCENT;
+    // The phone's cover art, pulled over Bluetooth by the radio daemon and decoded here,
+    // lends the page its colour as a local cover does; without it the player's own accent.
+    let art = ui.receiver_art();
+    let accent = if art {
+        ui.cover_accent()
+    } else {
+        color::ACCENT
+    };
     c.glow(150., 90., 300., 210., alpha(accent, 0x3C));
     c.glow(420., 60., 160., 120., alpha(accent, 0x1E));
     c.fade_from_bottom(0., 120., WIDTH, HEIGHT - 120., 0x06070ADC);
     components::status_bar(c, ui, m, "", true);
 
-    // The phone where the cover is: its initials, as a station without a logo.
-    components::initials_tile(c, &phone, 26., 46., 176.);
+    // The artwork where the cover is; the phone's initials keep the place while the daemon
+    // pulls (or when the phone serves no art), as a station without a logo.
+    if art {
+        cover_shadow(c, 26., 46., 176.);
+        c.draw.push(Quad {
+            tex: Tex::Art,
+            ..Quad::rect(26., 46., 176., 176., color::TEXT)
+        });
+    } else {
+        components::initials_tile(c, &phone, 26., 46., 176.);
+    }
     // The three lines: the track, or the phone itself when it tells no track.
     let (title, second, third) = match media {
         Some(media) => (

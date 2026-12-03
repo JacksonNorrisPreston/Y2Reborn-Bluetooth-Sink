@@ -185,6 +185,7 @@ fn receiver_view(s: &bluetooth::Status, r: &bluetooth::ReceiverState) -> Receive
             title: m.title.clone().unwrap_or_default(),
             artist: m.artist.clone().unwrap_or_default(),
             album: m.album.clone().unwrap_or_default(),
+            artwork: m.artwork.as_ref().map(|a| a.path.clone()),
         }),
     }
 }

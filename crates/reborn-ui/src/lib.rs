@@ -363,6 +363,10 @@ pub struct ReceiverMedia {
     pub title: String,
     pub artist: String,
     pub album: String,
+    /// The daemon's cached cover-art file for the current handle, when it pulled one: the
+    /// player decodes it off-thread. Absent while a pull runs (the pane falls back to the
+    /// phone's initials rather than showing a stale album) and when the phone serves none.
+    pub artwork: Option<String>,
 }
 
 impl ReceiverMedia {
@@ -394,6 +398,17 @@ impl Ui {
     /// Now Playing extrapolates the position from.
     pub fn note_receiver_media(&self) {
         self.receiver_media_at.set(Some(Instant::now()));
+    }
+
+    /// Whether the receiver's cover art is decoded and shown as Now Playing's picture.
+    pub fn receiver_art(&self) -> bool {
+        self.receiver_art.get()
+    }
+
+    /// The receiver's cover art's shown state: set when its decode lands, cleared while the
+    /// daemon pulls (or publishes none for the current handle).
+    pub fn show_receiver_art(&self, shown: bool) {
+        self.receiver_art.set(shown);
     }
 }
 
@@ -564,6 +579,9 @@ pub struct Ui {
     /// When the phone's media (track, status or position) was last observed: the anchor the
     /// receiver's Now Playing extrapolates the position from.
     pub(crate) receiver_media_at: std::cell::Cell<Option<Instant>>,
+    /// The phone's cover art has been decoded and uploaded: the receiver's Now Playing
+    /// shows it (phase 5); while a pull runs, the phone's initials tile keeps the place.
+    pub(crate) receiver_art: std::cell::Cell<bool>,
     pub radio: RadioView,
     pub lastfm: LastFmView,
     pub share: ShareView,

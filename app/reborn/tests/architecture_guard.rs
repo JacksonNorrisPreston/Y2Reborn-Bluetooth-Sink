@@ -21,11 +21,16 @@ const PLATFORM_LITERALS: [&str; 9] = [
 ];
 
 /// Justified exceptions outside the platform crate: (file, literal, reason).
-const ALLOWED: [(&str, &str, &str); 10] = [
+const ALLOWED: [(&str, &str, &str); 11] = [
     (
         "app/reborn/src/artwork.rs",
         "\"/proc/",
         "test-only descriptor inventory verifies cached art cannot block SD eject",
+    ),
+    (
+        "crates/y2p-contract/src/radiod_tests.rs",
+        "\"/run/y2",
+        "vendored platform contract test: the daemon's cover-art cache path is data, not access",
     ),
     (
         "crates/reborn-observability/src/lib.rs",

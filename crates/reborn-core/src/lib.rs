@@ -580,6 +580,18 @@ pub fn logo_key(url: &str) -> u64 {
     hash | 1 << 63
 }
 
+/// The receiver's cover-art identity: the daemon's cache path hashed into its own class
+/// (bit 62, below the logos' top bit; nothing owns the picture and a failed decode
+/// settles), so the player asks its artwork worker for it by key like a logo.
+pub fn receiver_art_key(path: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in path.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash & !(1 << 63) | 1 << 62
+}
+
 /// "hip hop" → "Hip Hop"; words already in capitals stay ("BBC", "80s").
 pub fn capitalise(text: &str) -> String {
     text.split(' ')
@@ -2215,6 +2227,19 @@ mod radio_station_tests {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn the_receiver_art_key_names_its_picture_and_stays_away_from_the_others() {
+        // The same path is the same picture; a pulled album's new handle is a new key.
+        // Neutral paths: the real one arrives as data from the platform client.
+        let key = receiver_art_key("/cache/0000032.jpg");
+        assert_eq!(key, receiver_art_key("/cache/0000032.jpg"));
+        assert_ne!(key, receiver_art_key("/cache/0000042.jpg"));
+        // Its own bit, away from the logos (the top bit) and from every cover.
+        assert_eq!(key >> 63, 0);
+        assert_eq!(key >> 62 & 1, 1);
+        assert_eq!(receiver_art_key("/cache/0000032.jpg") >> 62 & 1, 1);
+        assert_eq!(logo_key("https://fip/logo.png") >> 63, 1);
+    }
     #[test]
     fn films_in_formats_the_player_cannot_show_are_films_that_do_not_play() {
         let film = |codec: &str| Track {

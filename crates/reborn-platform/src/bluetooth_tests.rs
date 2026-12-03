@@ -244,6 +244,13 @@ fn a_receiver_state_with_its_media_player_becomes_one_status() {
             duration_ms: Some(246_398),
             track_number: Some(3),
             number_of_tracks: Some(12),
+            obex_port: Some(4097),
+            img_handle: Some("0000032".into()),
+            artwork: Some(radiod::Artwork {
+                handle: "0000032".into(),
+                path: "/run/y2/coverart/0000032.jpg".into(),
+                bytes: 48_701,
+            }),
         }),
     });
     let status = status_from(&state);
@@ -263,6 +270,39 @@ fn a_receiver_state_with_its_media_player_becomes_one_status() {
     assert_eq!(media.duration_ms, Some(246_398));
     assert_eq!(media.track_number, Some(3));
     assert_eq!(media.number_of_tracks, Some(12));
+    // The cover art the daemon pulled over Bluetooth: the observations and the cached file.
+    assert_eq!(media.obex_port, Some(4097));
+    assert_eq!(media.img_handle.as_deref(), Some("0000032"));
+    let artwork = media.artwork.expect("the pulled artwork");
+    assert_eq!(artwork.handle, "0000032");
+    assert_eq!(artwork.path, "/run/y2/coverart/0000032.jpg");
+    assert_eq!(artwork.bytes, 48_701);
+    // An older daemon publishes none of the cover-art fields: the rest still arrives.
+    state.receiver.as_mut().expect("state").media = state
+        .receiver
+        .as_ref()
+        .and_then(|r| r.media.clone())
+        .map(|m| radiod::Media {
+            name: m.name,
+            status: m.status,
+            position_ms: m.position_ms,
+            title: m.title,
+            artist: m.artist,
+            album: m.album,
+            duration_ms: m.duration_ms,
+            track_number: m.track_number,
+            number_of_tracks: m.number_of_tracks,
+            obex_port: None,
+            img_handle: None,
+            artwork: None,
+        });
+    let bare_media = status_from(&state)
+        .receiver
+        .and_then(|r| r.media)
+        .expect("the media is still there");
+    assert_eq!(bare_media.obex_port, None);
+    assert_eq!(bare_media.img_handle, None);
+    assert_eq!(bare_media.artwork, None);
     // The radio plays no source stream in Receiver Mode, whatever PCMs are listed.
     assert_eq!(
         status.playback_pcm("12:34:56:78:90:AB").err().as_deref(),

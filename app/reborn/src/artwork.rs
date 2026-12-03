@@ -110,6 +110,12 @@ pub enum Art {
     // The benchmark build shares this file and decodes covers only.
     #[allow(dead_code)]
     Logo(PathBuf),
+    // The benchmark build shares this file and decodes covers only.
+    #[allow(dead_code)]
+    /// The receiver's cover art, pulled over Bluetooth by the radio daemon: a JPEG file in
+    /// the daemon's cache, decoded like a folder cover (a centre-cropped square — the phone
+    /// serves the AVRCP feature's mandated 200×200).
+    Receiver(PathBuf),
 }
 impl From<Key> for Art {
     fn from(key: Key) -> Self {
@@ -129,20 +135,26 @@ impl Art {
                     .ok()
                     .and_then(|fitted| reborn_ui::art::logo_tile(&fitted))
             }
+            Self::Receiver(path) => {
+                let _cpu_hint = reborn_platform::workload::CpuWorkloadLease::acquire_workload_hint(
+                    reborn_platform::workload::Class::ArtworkDecode,
+                );
+                reborn_media::external_artwork(path, side as u32).ok()
+            }
         }
     }
     /// The folder's covers (`Key::folder_revision`); a logo has no folder.
     fn folder_revision(&self) -> u64 {
         match self {
             Self::Track(key) => key.folder_revision(),
-            Self::Logo(_) => 0,
+            Self::Logo(_) | Self::Receiver(_) => 0,
         }
     }
     /// Size and modification time of the source, part of a cache file's name.
     fn revision(&self) -> (u64, i64) {
         match self {
             Self::Track(key) => key.revision(),
-            Self::Logo(path) => std::fs::metadata(path)
+            Self::Logo(path) | Self::Receiver(path) => std::fs::metadata(path)
                 .map(|m| {
                     (
                         m.len(),

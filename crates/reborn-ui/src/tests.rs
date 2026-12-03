@@ -8,6 +8,7 @@ use reborn_core::{
     },
     AppModel, DateField, Effect, PlaybackState, Source,
 };
+use reborn_graphics::{Quad, Tex};
 use std::path::PathBuf;
 
 fn library() -> Vec<Track> {
@@ -2970,6 +2971,7 @@ fn receiver(phone: Option<&str>) -> ReceiverView {
         title: "Fake Song 2".into(),
         artist: "Fake Artist".into(),
         album: "Fake Album".into(),
+        artwork: None,
     });
     ReceiverView {
         phone: phone.map(str::to_owned),
@@ -3090,6 +3092,36 @@ fn receiver_now_playing_shows_the_phones_track_without_a_local_one() {
     let text = drawn_text(&quads);
     assert!(text.contains("Playing from Pixel"), "{text}");
     assert!(text.contains("No track info"), "{text}");
+}
+
+#[test]
+fn the_receivers_now_playing_wears_the_pulled_cover_art() {
+    // Phase 5: the daemon pulled the phone's album JPEG over Bluetooth and the player decoded
+    // it — the pane shows it where a local cover is. While it is pulled (or when the phone
+    // serves none) the phone's initials keep the place, never a stale album.
+    let mut ui = radios();
+    ui.bluetooth = receiver_bluetooth();
+    let mut m = app(Screen::NowPlaying);
+    m.queue.clear();
+    let cover = |quads: &[Quad]| {
+        quads
+            .iter()
+            .any(|q| q.tex == Tex::Art && q.x == 26. && q.y == 46. && q.w == 176.)
+    };
+    let before = ui.draw(&m, &m.library.tracks, false);
+    assert!(
+        !cover(&before),
+        "no art before the decode: the initials keep the place"
+    );
+    ui.show_receiver_art(true);
+    let after = ui.draw(&m, &m.library.tracks, false);
+    assert!(cover(&after), "the decoded art fills the cover's place");
+    ui.show_receiver_art(false);
+    let cleared = ui.draw(&m, &m.library.tracks, false);
+    assert!(
+        !cover(&cleared),
+        "the art goes with the handle it was pulled for"
+    );
 }
 
 #[test]
