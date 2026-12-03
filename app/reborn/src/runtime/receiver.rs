@@ -140,8 +140,13 @@ impl Runtime {
                     self.ui.receiver_streaming = false;
                     self.dirty.mark_render();
                 }
-                Event::CaptureLost(error) => {
-                    flash = Some(format!("Bluetooth stream lost: {error}"));
+                // A pause ends the capture PCM inside BlueALSA (the plan's
+                // §5.2 normal pause path), so it is not the owner's alarm: the
+                // engine reopens it for the resume. A real disconnect is the
+                // bridge stopping above, which flashes on its own.
+                Event::CaptureLost(_) => {
+                    self.ui.receiver_streaming = false;
+                    self.dirty.mark_render();
                 }
                 Event::WiredFailed(error) => {
                     flash = Some(format!("Headphone output error: {error}"));

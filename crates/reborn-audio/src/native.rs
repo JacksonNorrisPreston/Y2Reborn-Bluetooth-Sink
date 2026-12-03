@@ -807,8 +807,16 @@ impl AlsaCapture {
         // SAFETY: synchronous C constructor receives live input and output storage.
         let r = unsafe { rb_capture_open(name.as_ptr(), rate, native_format(format), 2, &mut raw) };
         if r < 0 {
+            // EBUSY (a client still holds the PCM) and ENODEV (the phone is
+            // between streams) are the pause path's expected answers while the
+            // engine waits for the phone's next Start, not a fault.
+            let level = if r == -16 || r == -19 {
+                Level::Info
+            } else {
+                Level::Error
+            };
             log.emit(
-                Level::Error,
+                level,
                 "alsa",
                 "capture_open_failed",
                 &error(r),

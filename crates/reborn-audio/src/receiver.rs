@@ -271,7 +271,11 @@ fn run(
         let _ = events.send(Event::Ended);
     };
 
-    let mut stream = match capture() {
+    // `None` while the capture is lost: BlueALSA allows one client per PCM, so
+    // the handle that saw the error must be closed before the retry opens the
+    // phone's PCM again (an idle phone keeps it DISCONNECTED, and a live slot
+    // answers every reopen with EBUSY for as long as this handle lives).
+    let opened = match capture() {
         Ok(stream) => stream,
         Err(error) => {
             log.emit(
@@ -285,7 +289,8 @@ fn run(
             return ended(Event::CaptureLost(error));
         }
     };
-    let (rate, format) = (stream.rate(), stream.format());
+    let (rate, format) = (opened.rate(), opened.format());
+    let mut stream: Option<Box<dyn CaptureStream>> = Some(opened);
     let in_frame = format.bytes_per_frame();
     log.emit(
         Level::Info,
@@ -352,7 +357,7 @@ fn run(
         if capture_lost.is_some() && capture_retry_at.is_none_or(|at| Instant::now() >= at) {
             match capture() {
                 Ok(next) => {
-                    stream = next;
+                    stream = Some(next);
                     capture_lost = None;
                     capture_backoff = 0;
                 }
@@ -369,29 +374,39 @@ fn run(
         // loop must come back to the top (the stop flag lives there), so a
         // capture that always has data cannot keep it.
         if capture_lost.is_none() {
-            while ring.len() < high * in_frame {
-                match stream.read(&mut capture_buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        last_data = Instant::now();
-                        read_frames += n as u64;
-                        ring.extend(&capture_buf[..n * in_frame]);
-                    }
-                    Err(error) => {
-                        capture_lost = Some(error.clone());
-                        capture_retry_at = None;
-                        log.emit(
-                            Level::Warn,
-                            "receiver",
-                            "receiver_capture_lost",
-                            "the capture PCM went away; waiting for the next Start",
-                            Some(correlation),
-                            json!({"error": capture_lost}),
-                        );
-                        let _ = events.send(Event::CaptureLost(error));
-                        break;
+            let mut lost: Option<String> = None;
+            if let Some(stream) = stream.as_mut() {
+                while ring.len() < high * in_frame {
+                    match stream.read(&mut capture_buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            last_data = Instant::now();
+                            read_frames += n as u64;
+                            ring.extend(&capture_buf[..n * in_frame]);
+                        }
+                        Err(error) => {
+                            lost = Some(error);
+                            break;
+                        }
                     }
                 }
+            }
+            if let Some(error) = lost {
+                // The handle is closed BEFORE the retry, never kept: BlueALSA's
+                // one-client slot is what made the old reopen answer EBUSY for
+                // the rest of the session (a 20-cycle pause test, 2026-12-03).
+                stream = None;
+                capture_lost = Some(error.clone());
+                capture_retry_at = None;
+                log.emit(
+                    Level::Info,
+                    "receiver",
+                    "receiver_capture_lost",
+                    "the phone paused; waiting for its next start",
+                    Some(correlation),
+                    json!({"error": error}),
+                );
+                let _ = events.send(Event::CaptureLost(error));
             }
         }
         // The phone cannot be paused longer than its own buffer: a ring above
@@ -600,7 +615,13 @@ fn run(
         // 6. Nothing to do: wait for the phone, or for the next pass (the
         // wired side needs feeding every few periods).
         if carry.is_empty() && ring.len() < low * in_frame {
-            let _ = stream.wait(tuning.idle.as_millis() as u32);
+            match stream.as_ref() {
+                Some(stream) => {
+                    let _ = stream.wait(tuning.idle.as_millis() as u32);
+                }
+                // Lost: no handle to wait on; the retry's backoff paces the loop.
+                None => thread::sleep(tuning.idle),
+            }
         }
     }
 }
@@ -889,6 +910,103 @@ mod tests {
         assert!(
             seen.iter().any(|e| matches!(e, Event::CaptureLost(_))),
             "the loss was reported: {seen:?}"
+        );
+        assert!(
+            seen.contains(&Event::Streaming),
+            "the reopened capture streams: {seen:?}"
+        );
+    }
+
+    /// One BlueALSA PCM client slot: a second open while the first handle lives
+    /// is refused with EBUSY, exactly as the daemon answers (one client per
+    /// PCM). The slot frees only when the handle drops — not when a read sees
+    /// the transport go idle.
+    struct OneClientCapture {
+        slot: Arc<AtomicBool>,
+        script: Box<dyn Fn() -> Result<usize, String> + Send>,
+    }
+
+    impl Drop for OneClientCapture {
+        fn drop(&mut self) {
+            self.slot.store(false, Ordering::SeqCst);
+        }
+    }
+
+    impl CaptureStream for OneClientCapture {
+        fn read(&mut self, out: &mut [u8]) -> Result<usize, String> {
+            let frames = (self.script)()?.min(out.len() / 4);
+            for byte in out[..frames * 4].iter_mut() {
+                *byte = 1;
+            }
+            Ok(frames)
+        }
+        fn wait(&self, _ms: u32) -> bool {
+            std::thread::sleep(Duration::from_millis(1));
+            true
+        }
+        fn rate(&self) -> u32 {
+            44_100
+        }
+        fn format(&self) -> PcmFormat {
+            PcmFormat::S16LE
+        }
+        fn buffered(&self) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn a_lost_capture_is_closed_before_the_reopen() {
+        // The phone pauses: BlueALSA ends the client's PCM (ENODEV) but the
+        // handle keeps the daemon's one-client slot. Unless the engine closes
+        // it first, every reopen answers EBUSY and the receiver never returns
+        // (measured on the player, 20 pause cycles, 2026-12-03).
+        let started = Instant::now();
+        let slot = Arc::new(AtomicBool::new(false));
+        let opens = Arc::new(AtomicU64::new(0));
+        let first = Arc::new(AtomicBool::new(true));
+        let capture = {
+            let slot = slot.clone();
+            let opens = opens.clone();
+            let first = first.clone();
+            move || {
+                if slot.swap(true, Ordering::SeqCst) {
+                    return Err("ALSA -16: Device or resource busy".into());
+                }
+                opens.fetch_add(1, Ordering::SeqCst);
+                let script: Box<dyn Fn() -> Result<usize, String> + Send> =
+                    if first.swap(false, Ordering::SeqCst) {
+                        Box::new(move || {
+                            if started.elapsed() < Duration::from_millis(40) {
+                                Ok(2048)
+                            } else {
+                                Err("ALSA -19: No such device".into())
+                            }
+                        })
+                    } else {
+                        Box::new(|| Ok(2048))
+                    };
+                Ok(Box::new(OneClientCapture {
+                    slot: slot.clone(),
+                    script,
+                }) as Box<dyn CaptureStream>)
+            }
+        };
+        let sink = Arc::new(Mutex::new(FakeSink::new(false)));
+        let factory = {
+            let sink = sink.clone();
+            move || Ok(Box::new(FakeSinkView(sink.clone())) as Box<dyn AudioSink>)
+        };
+        let (_handle, events) = ReceiverHandle::spawn(spec(), Box::new(capture), Box::new(factory));
+        let seen = collect(&events, Duration::from_millis(400));
+        assert!(
+            seen.iter().any(|e| matches!(e, Event::CaptureLost(_))),
+            "the pause was reported: {seen:?}"
+        );
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            2,
+            "the dead handle was closed and the PCM reopened: {seen:?}"
         );
         assert!(
             seen.contains(&Event::Streaming),
