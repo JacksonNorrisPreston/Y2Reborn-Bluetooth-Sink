@@ -109,9 +109,21 @@ impl Runtime {
     /// (the mode is explicit; the owner's music comes back paused when it is turned off).
     /// Turning it off ends the bridge; the radio pages the preferred headset again.
     pub(crate) fn on_bluetooth_receiver(&mut self) -> Result<(), String> {
-        let on = self.bt_state.mode != bluetooth::BluetoothMode::Receiver;
-        if on && self.model.playback == reborn_core::PlaybackState::Playing {
-            self.pause();
+        let on = !crate::receiver_mode_selected(self.receiver_mode_request, self.bt_state.mode);
+        if on {
+            // The receiver engine opens the wired DAC the moment the phone streams: release
+            // local playback's sink first (a held pause kept it open and answered the engine
+            // with ALSA -16 until the hold limit, device report 2026-12-17).
+            if let Err(error) = self.stop_local_for_receiver() {
+                self.log.emit(
+                    Level::Warn,
+                    "receiver",
+                    "jack_release_slow",
+                    "Local audio did not close before Receiver Mode",
+                    None,
+                    json!({"error": error}),
+                );
+            }
         }
         let mode = if on {
             bluetooth::BluetoothMode::Receiver
@@ -124,6 +136,12 @@ impl Runtime {
             .commands
             .try_send(bluetooth::Command::Mode(mode))
             .map_err(|_| "Bluetooth busy")?;
+        self.receiver_mode_request = Some(mode);
+        if !on {
+            // End the bridge and its wired sink now: the next local Play must find the jack
+            // free, not wait out the daemon's mode status round trip.
+            self.receiver_stop();
+        }
         self.ui.flash(if on {
             "Bluetooth receiver is on"
         } else {

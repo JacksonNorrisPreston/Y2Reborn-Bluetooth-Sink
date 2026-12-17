@@ -317,6 +317,7 @@ pub(crate) fn run() -> Result<(), String> {
         receiver_events: None,
         receiver_generation: 0,
         receiver_address: String::new(),
+        receiver_mode_request: None,
         bt_volume: BtVolume::default(),
         graphics,
         graphics_recovery: graphics_recovery::Recovery::default(),
@@ -1743,6 +1744,9 @@ impl MainLoop {
             }
             rt.ui.pairing = pairing;
             rt.bt_state = s;
+            if rt.receiver_mode_request == Some(rt.bt_state.mode) {
+                rt.receiver_mode_request = None;
+            }
             rt.receiver_follow_status();
         }
         if snapshots > 1 {

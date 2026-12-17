@@ -333,6 +333,9 @@ struct Runtime {
     receiver_events: Option<std::sync::mpsc::Receiver<reborn_audio::Event>>,
     receiver_generation: u64,
     receiver_address: String,
+    /// The radio role the owner asked for until the daemon publishes it: lets local playback
+    /// start at once when leaving Receiver Mode, and stay off while entering or inside it.
+    receiver_mode_request: Option<bluetooth::BluetoothMode>,
     bt_volume: BtVolume,
     graphics: Option<Renderer>,
     graphics_recovery: graphics_recovery::Recovery,
@@ -529,6 +532,17 @@ fn receiver_holds_sleep_off(bt: &bluetooth::Status) -> bool {
         bt.receiver.as_ref().is_some_and(|r| r.connected.is_some()),
         bt.receiver.as_ref().is_some_and(|r| r.streaming),
     )
+}
+
+/// Whether the radio is in Receiver Mode as the owner asked for it: the pending request wins
+/// over the published status until the daemon confirms it. Local playback must not open the
+/// wired mirror of the receiver engine: the two ALSA opens are exclusive (device report
+/// 2026-12-17: ALSA -16 switching local music and Receiver Mode).
+pub(crate) fn receiver_mode_selected(
+    requested: Option<bluetooth::BluetoothMode>,
+    observed: bluetooth::BluetoothMode,
+) -> bool {
+    requested.unwrap_or(observed) == bluetooth::BluetoothMode::Receiver
 }
 
 #[derive(Default, Clone, Copy)]
@@ -808,6 +822,9 @@ fn friendly_error(error: &str) -> String {
     }
     if lower.contains("unavailable") || lower.contains("not ready") || lower.contains("starting") {
         return "Not ready yet. Try again in a moment.".into();
+    }
+    if lower.contains("turn off bluetooth receiver") {
+        return error.to_owned();
     }
     if lower.contains("busy") {
         return "Still working on the last request. Try again in a moment.".into();

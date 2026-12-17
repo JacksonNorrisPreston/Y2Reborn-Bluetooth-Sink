@@ -29,11 +29,17 @@ impl Runtime {
     /// `bt_state` was updated.
     pub(crate) fn receiver_follow_status(&mut self) {
         let status = &self.bt_state;
-        let wanted = status.receiver.as_ref().and_then(|receiver| {
-            let address = receiver.connected.as_deref()?;
-            let pcm = status.capture_pcm(address).ok()?;
-            Some((address.to_owned(), pcm))
-        });
+        // While leaving Receiver Mode the published status can still be the old one until the
+        // daemon answers: do not restart the bridge the owner just switched off.
+        let wanted = crate::receiver_mode_selected(self.receiver_mode_request, status.mode)
+            .then(|| {
+                status.receiver.as_ref().and_then(|receiver| {
+                    let address = receiver.connected.as_deref()?;
+                    let pcm = status.capture_pcm(address).ok()?;
+                    Some((address.to_owned(), pcm))
+                })
+            })
+            .flatten();
         match (self.receiver.is_some(), wanted) {
             (true, Some((address, pcm))) => {
                 // The engine's stream is its generation: a changed stream (a
@@ -56,12 +62,10 @@ impl Runtime {
     /// is explicit; the engine's wired open waits out the sink's release),
     /// and the engine owns the jack until its stream ends.
     fn receiver_start(&mut self, address: String, pcm: reborn_core::BluetoothPcm) {
-        // Local playback gives up the output: a pause releases the wired sink
-        // within its hold, and the engine's own open retry (half a second)
-        // rides that out; Bluetooth output ended with the mode switch anyway.
-        if self.model.playback == reborn_core::PlaybackState::Playing {
-            self.pause();
-        }
+        // One owner of the wired DAC (plan §5.5): local playback gives the jack up with a
+        // bounded, acknowledged release before the engine may open it. A held pause kept the
+        // device open and made the engine's open fail ALSA -16 until the hold limit.
+        let _ = self.stop_local_for_receiver();
         let eq = self.model.settings.active_eq();
         let dsp = receiver_dsp(&eq);
         let spec = ReceiverSpec {
@@ -130,6 +134,7 @@ impl Runtime {
         self.receiver_events = None;
         self.receiver_generation = 0;
         self.receiver_address.clear();
+        self.ui.receiver_streaming = false;
         self.log.emit(
             Level::Info,
             "receiver",

@@ -25,6 +25,9 @@ impl Runtime {
         }
     }
     pub(crate) fn load(&mut self) -> Result<(), String> {
+        if crate::receiver_mode_selected(self.receiver_mode_request, self.bt_state.mode) {
+            return Err("Turn off Bluetooth Receiver to play local music".into());
+        }
         if self.wait_for_lost_peer() {
             return Ok(());
         }
@@ -361,6 +364,51 @@ impl Runtime {
         self.dirty.mark_both();
         self.checkpoint();
     }
+    /// End local playback's claim on the wired jack for Receiver Mode: the song stays where it
+    /// is, paused, any start in flight is abandoned, and the sink is closed with the bounded wait
+    /// the sleep path uses, before the receiver engine opens the wired device. Without this a
+    /// pause held in place kept the DAC open and the receiver's open answered ALSA -16 (device
+    /// report 2026-12-17: switching local music to Receiver Mode).
+    pub(crate) fn stop_local_for_receiver(&mut self) -> Result<(), String> {
+        self.abandon_pending_reconfiguration();
+        let active = matches!(
+            self.model.playback,
+            PlaybackState::Playing | PlaybackState::Buffering
+        );
+        if active {
+            self.playback_hints.clear();
+            self.model.playback = PlaybackState::Paused;
+            self.log.emit(
+                Level::Info,
+                "playback",
+                "paused",
+                "Playback stopped for Bluetooth Receiver",
+                None,
+                json!({"position_ms": self.model.position_ms, "receiver": true}),
+            );
+        }
+        self.seek_until = None;
+        self.held_since = None;
+        self.model.invalidate();
+        self.active_transport_generation = None;
+        self.dirty.mark_both();
+        let released = self.playback.stop_and_wait(self.model.generation);
+        if let Err(error) = &released {
+            self.log.emit(
+                Level::Warn,
+                "audio",
+                "sink_release_slow",
+                "The local audio sink did not close for Bluetooth Receiver",
+                None,
+                json!({"error": error}),
+            );
+        }
+        if active {
+            self.checkpoint();
+        }
+        released
+    }
+
     pub(crate) fn fail_active_transport(&mut self, error: &str) {
         self.abandon_pending_reconfiguration();
         self.model.invalidate();

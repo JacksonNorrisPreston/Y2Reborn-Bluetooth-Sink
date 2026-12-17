@@ -303,6 +303,7 @@ fn run(
     let mut out_frame = 0usize;
     let mut out_buf: Vec<u8> = Vec::new();
     let mut wired_retry_at = Instant::now();
+    let mut wired_error: Option<String> = None;
     let mut last_data = Instant::now();
     let mut last_check = Instant::now();
     let mut last_metric = Instant::now();
@@ -424,6 +425,7 @@ fn run(
                             out_buf = vec![0u8; 4096 * out_frame];
                             processor = Some(built);
                             wired = Some(opened);
+                            wired_error = None;
                             let _ = events.send(Event::Streaming);
                         }
                         Err(error) => {
@@ -443,15 +445,22 @@ fn run(
                 }
                 Err(error) => {
                     wired_retry_at = Instant::now() + tuning.wired_retry;
-                    log.emit(
-                        Level::Error,
-                        "receiver",
-                        "receiver_wired_open",
-                        &error,
-                        Some(correlation),
-                        json!({"error": error}),
-                    );
-                    let _ = events.send(Event::WiredFailed(error));
+                    // Retry quietly while the same refusal repeats: a busy device is retried
+                    // every tuning.wired_retry until it opens (the runtime now releases local
+                    // playback first, plan §5.5), and one visible report is enough instead of
+                    // an error and UI flash every pass (device report 2026-12-17).
+                    if wired_error.as_deref() != Some(error.as_str()) {
+                        log.emit(
+                            Level::Error,
+                            "receiver",
+                            "receiver_wired_open",
+                            &error,
+                            Some(correlation),
+                            json!({"error": error}),
+                        );
+                        let _ = events.send(Event::WiredFailed(error.clone()));
+                        wired_error = Some(error);
+                    }
                     // The phone keeps streaming into the ring; the next pass
                     // tries the wired output again.
                 }
@@ -504,6 +513,7 @@ fn run(
                     let _ = processor.flush();
                 }
                 processor = None;
+                wired_error = None;
                 log.emit(
                     Level::Info,
                     "receiver",
@@ -602,7 +612,7 @@ mod tests {
     use super::*;
     use reborn_observability::Observer;
     use std::sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Mutex,
     };
 
@@ -819,6 +829,57 @@ mod tests {
                 .expect("gains")
                 .is_empty(),
             "the engine must not touch the Master: the sink's wrapper owns it"
+        );
+    }
+
+    #[test]
+    fn a_busy_wired_open_is_retried_and_reported_once() {
+        let started = Instant::now();
+        let capture = move || {
+            Ok(Box::new(FakeCapture {
+                rate: 44_100,
+                script: Box::new(move || {
+                    Ok(if Instant::now() < started + Duration::from_millis(200) {
+                        2048
+                    } else {
+                        0
+                    })
+                }),
+            }) as Box<dyn CaptureStream>)
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::new(Mutex::new(FakeSink::new(false)));
+        let factory = {
+            let attempts = attempts.clone();
+            let sink = sink.clone();
+            move || {
+                if attempts.fetch_add(1, Ordering::AcqRel) < 2 {
+                    return Err("ALSA -16: Device or resource busy".into());
+                }
+                Ok(Box::new(FakeSinkView(sink.clone())) as Box<dyn AudioSink>)
+            }
+        };
+        let (_handle, events) = ReceiverHandle::spawn(spec(), Box::new(capture), Box::new(factory));
+        let seen = collect(&events, Duration::from_millis(280));
+        let failures = seen
+            .iter()
+            .filter(|event| matches!(event, Event::WiredFailed(_)))
+            .count();
+        assert_eq!(
+            failures, 1,
+            "one report per refusal, not every retry: {seen:?}"
+        );
+        assert!(
+            seen.contains(&Event::Streaming),
+            "the busy open opened: {seen:?}"
+        );
+        assert!(
+            attempts.load(Ordering::Acquire) >= 3,
+            "the busy open was retried"
+        );
+        assert!(
+            sink.lock().expect("sink").written.load(Ordering::Relaxed) > 0,
+            "audio reached the sink"
         );
     }
 
